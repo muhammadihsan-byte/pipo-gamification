@@ -149,6 +149,8 @@ BEGIN
   END IF;
   SELECT jsonb_build_object('id',g.id,'title',g.title,'creator_id',g.creator_id,
     'currency_code',g.currency_code,'target_minor',g.target_minor,'status',g.status,
+    'members',coalesce((SELECT jsonb_agg(jsonb_build_object('user_id',m.user_id,'role',m.role,'state',m.state) ORDER BY m.user_id)
+      FROM pipo_group_private.members m WHERE m.plan_id=g.id AND (m.state='accepted' OR g.creator_id=v_actor)),'[]'::jsonb),
     'recorded_minor',coalesce((SELECT sum(c.amount_minor) FROM pipo_group_private.contributions c WHERE c.plan_id=g.id),0),
     'contributions',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'member_id',c.user_id,
       'amount_minor',c.amount_minor,'created_at',c.created_at) ORDER BY c.created_at,c.id)

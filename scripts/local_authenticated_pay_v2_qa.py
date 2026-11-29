@@ -33,6 +33,11 @@ def install(db_url: str) -> None:
          "-f", "supabase/proposals/issue28_pay_schema_v2_REVIEW_ONLY.sql"],
         check=True, timeout=40, stdout=subprocess.DEVNULL
     )
+    subprocess.run(
+        ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", db_url,
+         "-f", "supabase/proposals/issue17_group_saving_v1_REVIEW_ONLY.sql"],
+        check=True, timeout=40, stdout=subprocess.DEVNULL
+    )
     run_sql(db_url, """
     INSERT INTO pipo_billing_private.apple_catalog
       (environment,product_id,bundle_id,benefit,enabled)
@@ -70,6 +75,69 @@ def snapshot(base: str, anon: str, token: str, user_id: str) -> dict:
             and row["free_group_creator_slots"] == 1,
             "Wrong authenticated user or free capacity")
     return row
+
+def group_qa(base: str, anon: str, service: str, alice: str, a_token: str,
+             bob: str, b_token: str) -> None:
+    charlie, c_token = make_user(base, service, anon, "charlie+groupv1qa@local.test")
+    group = str(uuid.uuid4())
+    event_a, event_b = str(uuid.uuid4()), str(uuid.uuid4())
+
+    def call(name: str, token: str, body: dict) -> tuple:
+        return api(base, anon, "/rest/v1/rpc/pipo_group_" + name + "_v1",
+                   bearer=token, method="POST", body=body)
+
+    def ok(name: str, token: str, body: dict):
+        status, result = call(name, token, body)
+        require(status == 200, f"Group {name} failed HTTP {status}")
+        return result
+
+    def denied(name: str, token: str, body: dict, statuses=(401, 403)):
+        status, _ = call(name, token, body)
+        require(status in statuses, f"Group {name} unexpectedly allowed/failed HTTP {status}")
+
+    create = dict(p_id=group, p_title="Shared trip", p_currency="IDR", p_target=1000)
+    require(ok("create", a_token, create) == group, "Create ID mismatch")
+    require(ok("create", a_token, create) == group, "Create retry mismatch")
+    denied("create", a_token, dict(create, p_id=str(uuid.uuid4())), (400,))
+    denied("read", b_token, dict(p_plan=group))
+    require(ok("invite", a_token, dict(p_plan=group, p_recipient=bob)) == "pending",
+            "B invite failed")
+    require(ok("invite", a_token, dict(p_plan=group, p_recipient=charlie)) == "pending",
+            "C invite failed")
+    require(ok("revoke", a_token, dict(p_plan=group, p_recipient=charlie)) == "revoked",
+            "C revoke failed")
+    invites = ok("pending", b_token, {})
+    require(len(invites) == 1 and invites[0]["plan_id"] == group, "Addressed invite missing")
+    require(ok("pending", c_token, {}) == [], "Revoked invite leaked")
+    denied("read", b_token, dict(p_plan=group))
+    denied("record", b_token, dict(p_plan=group, p_id=event_b, p_amount=150))
+    denied("respond", c_token, dict(p_plan=group, p_accept=True))
+    require(ok("respond", b_token, dict(p_plan=group, p_accept=True)) == "accepted",
+            "Recipient could not accept")
+    require(ok("pending", b_token, {}) == [], "Accepted invite still pending")
+    denied("invite", b_token, dict(p_plan=group, p_recipient=charlie))
+    require(ok("record", a_token, dict(p_plan=group, p_id=event_a, p_amount=100)) == event_a,
+            "A contribution failed")
+    contribution = dict(p_plan=group, p_id=event_b, p_amount=150)
+    require(ok("record", b_token, contribution) == event_b, "B contribution failed")
+    require(ok("record", b_token, contribution) == event_b, "Exact replay not idempotent")
+    denied("record", b_token, dict(contribution, p_amount=151), (409,))
+    denied("record", b_token, dict(contribution, p_id=event_a, p_amount=100), (409,))
+    for token in (a_token, b_token):
+        plan = ok("read", token, dict(p_plan=group))
+        require(plan["recorded_minor"] == 250 and len(plan["contributions"]) == 2,
+                "Shared progress differs")
+    denied("read", c_token, dict(p_plan=group))
+    denied("record", c_token, dict(contribution, p_id=str(uuid.uuid4())))
+    status, _ = api(base, anon, "/rest/v1/rpc/pipo_group_read_v1",
+                    method="POST", body=dict(p_plan=group))
+    require(status in (401, 403), "Anonymous group read not denied")
+    own = str(uuid.uuid4())
+    require(ok("create", b_token, dict(create, p_id=own)) == own,
+            "Free member join consumed creator capacity")
+    print("PASS local signed JWT Group V1: addressed invitation, accepted membership,"
+          " owner permissions, shared contributions, replay and creator capacity")
+
 
 def main() -> None:
     env = local_stack_config()  # STRICT loopback check on every DB/API URL
@@ -160,6 +228,8 @@ def main() -> None:
     require(status == 200, "Delayed old purchase event not recorded")
     require(snapshot(base, anon, a_token, alice)["revision"] == 2,
             "Late purchase replay revived a refunded credit")
+
+    group_qa(base, anon, service, alice, a_token, bob, b_token)
 
     print("PASS local Auth/JWT/PostgREST Pay V2: A/B owner RLS, privileged grant denial,"
           " server-only synthetic grant, replay, refund and late event fail-close")
