@@ -3292,6 +3292,103 @@ final class SupabaseService {
     // flag. Neither method exists in the production app build. A later signed
     // client + audited server migration MUST approve any activation.
     #if PIPO_ISSUE80_STAGING
+    private func stageOnlyCheckGroupOwner(_ ownerID: UUID) throws {
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else { throw PipoGroupCloudError.accountChanged }
+    }
+
+    /// Staging RPCs only. No local mock member or pending name is silently
+    /// converted to a real user. UI and persistent delivery journal pending.
+    func stageOnlyCreateGroup(_ request: PipoGroupCreateRequest, ownerID: UUID) async throws -> PipoGroupCloudSnapshot {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let result: UUID = try await stageOnlyGroupCreateRPC(request)
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard result == request.p_id else { throw PipoGroupCloudError.invalidSnapshot }
+        let snapshot = try await stageOnlyReadGroup(planID: result, ownerID: ownerID)
+        guard snapshot.creatorID == ownerID, snapshot.title == request.p_title,
+              snapshot.targetMinor == request.p_target else { throw PipoGroupCloudError.invalidSnapshot }
+        return snapshot
+    }
+
+    func stageOnlyReadGroup(planID: UUID, ownerID: UUID) async throws -> PipoGroupCloudSnapshot {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let snapshot = try await stageOnlyGroupReadRPC(planID)
+        try stageOnlyCheckGroupOwner(ownerID)
+        try snapshot.validate(planID: planID, ownerID: ownerID)
+        return snapshot
+    }
+
+    func stageOnlyPendingGroupInvites(ownerID: UUID) async throws -> [PipoGroupCloudInvite] {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let invites = try await stageOnlyGroupPendingRPC()
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard invites.count <= 10_000, Set(invites.map(\.planID)).count == invites.count,
+              invites.allSatisfy({ $0.creatorID != ownerID && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.title.count <= 120 })
+        else { throw PipoGroupCloudError.invalidSnapshot }
+        return invites
+    }
+
+    func stageOnlyInviteGroupMember(planID: UUID, recipientID: UUID, ownerID: UUID) async throws -> String {
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard recipientID != ownerID else { throw PipoGroupCloudError.invalidRequest }
+        let state = try await stageOnlyGroupInviteRPC(planID, recipientID)
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard ["pending","accepted","declined","revoked"].contains(state)
+        else { throw PipoGroupCloudError.invalidSnapshot }
+        return state
+    }
+
+    func stageOnlyRespondToGroupInvite(planID: UUID, accept: Bool, ownerID: UUID) async throws -> PipoGroupCloudSnapshot? {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let state = try await stageOnlyGroupRespondRPC(.init(p_plan: planID, p_accept: accept))
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard state == (accept ? "accepted" : "declined") else { throw PipoGroupCloudError.invalidSnapshot }
+        if accept { return try await stageOnlyReadGroup(planID: planID, ownerID: ownerID) }
+        return nil
+    }
+
+    func stageOnlyRevokeGroupInvite(planID: UUID, recipientID: UUID, ownerID: UUID) async throws {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let state = try await stageOnlyGroupRevokeRPC(planID, recipientID)
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard state == "revoked" else { throw PipoGroupCloudError.invalidSnapshot }
+    }
+
+    /// Caller must persist a stable event UUID before sending; never create a
+    /// fresh event on retry. Remote acknowledgement alone is not a local save.
+    func stageOnlyRecordGroupContribution(_ request: PipoGroupContributionRequest, ownerID: UUID) async throws -> PipoGroupCloudSnapshot {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let id = try await stageOnlyGroupRecordRPC(request)
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard id == request.p_id else { throw PipoGroupCloudError.invalidSnapshot }
+        let snapshot = try await stageOnlyReadGroup(planID: request.p_plan, ownerID: ownerID)
+        guard snapshot.contributions.contains(where: { $0.id == id && $0.memberID == ownerID && $0.amountMinor == request.p_amount })
+        else { throw PipoGroupCloudError.invalidSnapshot }
+        return snapshot
+    }
+
+    private nonisolated func stageOnlyGroupCreateRPC(_ request: PipoGroupCreateRequest) async throws -> UUID {
+        try await client.rpc("pipo_group_create_v1", params: request).execute().value
+    }
+    private nonisolated func stageOnlyGroupReadRPC(_ id: UUID) async throws -> PipoGroupCloudSnapshot {
+        try await client.rpc("pipo_group_read_v1", params: ["p_plan": id.uuidString]).execute().value
+    }
+    private nonisolated func stageOnlyGroupPendingRPC() async throws -> [PipoGroupCloudInvite] {
+        try await client.rpc("pipo_group_pending_v1").execute().value
+    }
+    private nonisolated func stageOnlyGroupInviteRPC(_ id: UUID, _ recipient: UUID) async throws -> String {
+        try await client.rpc("pipo_group_invite_v1", params: ["p_plan": id.uuidString, "p_recipient": recipient.uuidString]).execute().value
+    }
+    private nonisolated func stageOnlyGroupRevokeRPC(_ id: UUID, _ recipient: UUID) async throws -> String {
+        try await client.rpc("pipo_group_revoke_v1", params: ["p_plan": id.uuidString, "p_recipient": recipient.uuidString]).execute().value
+    }
+    private nonisolated func stageOnlyGroupRespondRPC(_ request: PipoGroupRespondRequest) async throws -> String {
+        try await client.rpc("pipo_group_respond_v1", params: request).execute().value
+    }
+    private nonisolated func stageOnlyGroupRecordRPC(_ request: PipoGroupContributionRequest) async throws -> UUID {
+        try await client.rpc("pipo_group_record_v1", params: request).execute().value
+    }
+
     /// Staging only: refresh the owner-bound V2 entitlement projection.
     /// Never fall back to local paid counters or mutate the existing profile.
     func stageOnlyRefreshEntitlements(

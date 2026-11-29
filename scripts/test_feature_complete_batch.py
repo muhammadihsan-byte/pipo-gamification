@@ -212,3 +212,65 @@ enum Timeout: Error { case expected }
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("PASS: money-out receipt retention", result.stdout)
+
+    def test_group_cloud_contract(self):
+        import tempfile
+        import shutil
+        swiftc = shutil.which("swiftc")
+        self.assertIsNotNone(swiftc)
+        group = (ROOT / "Pipo/Core/GroupSaving/GroupSavingManager.swift").read_text()
+        harness = r'''
+import Foundation
+@main struct Runner {
+    static func main() throws {
+        let a=UUID(), b=UUID(), c=UUID(), g=UUID(), e=UUID()
+        let ma: [String:Any] = ["user_id":a.uuidString,"role":"creator","state":"accepted"]
+        let mb: [String:Any] = ["user_id":b.uuidString,"role":"member","state":"accepted"]
+        let mc: [String:Any] = ["user_id":c.uuidString,"role":"member","state":"pending"]
+        let entry: [String:Any] = ["id":e.uuidString,"member_id":b.uuidString,"amount_minor":150,"created_at":"2026-11-20T00:00:00.000Z"]
+        let data: [String:Any] = ["id":g.uuidString,"title":"Trip","creator_id":a.uuidString,
+            "currency_code":"IDR","target_minor":1000,"status":"active","recorded_minor":150,
+            "members":[ma,mb],"contributions":[entry]]
+        func decode(_ extra: [String:Any] = [:]) throws -> PipoGroupCloudSnapshot {
+            try JSONDecoder().decode(PipoGroupCloudSnapshot.self,
+                 from:JSONSerialization.data(withJSONObject:data.merging(extra){_,new in new}))
+        }
+        let valid = try decode()
+        try valid.validate(planID:g,ownerID:a)
+        try valid.validate(planID:g,ownerID:b)
+        try decode(["members":[ma,mb,mc]]).validate(planID:g,ownerID:a)
+        func reject(_ extra:[String:Any], _ owner:UUID) throws {
+            do { try decode(extra).validate(planID:g,ownerID:owner); fatalError("Invalid group accepted") }
+            catch PipoGroupCloudError.invalidSnapshot {}
+        }
+        try reject([:],c)
+        try reject(["members":[ma,mb,mc]],b)
+        try reject(["members":[ma,mb,mb]],a)
+        try reject(["contributions":[entry,entry],"recorded_minor":300],a)
+        try reject(["recorded_minor":151],a)
+        try reject(["currency_code":"USD"],a)
+        let request = try PipoGroupCreateRequest(id:g,title:" Trip ",targetMinor:1000)
+        let wire = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as! [String:Any]
+        precondition(Set(wire.keys) == Set(["p_id","p_title","p_currency","p_target"]))
+        precondition(wire["p_title"] as? String == "Trip")
+        let contribution = try PipoGroupContributionRequest(planID:g,eventID:e,amountMinor:150)
+        let contributionWire = try JSONSerialization.jsonObject(with:JSONEncoder().encode(contribution)) as! [String:Any]
+        precondition(Set(contributionWire.keys) == Set(["p_plan","p_id","p_amount"]))
+        do { _ = try PipoGroupContributionRequest(planID:g,eventID:e,amountMinor:-1); fatalError("Negative accepted") }
+        catch PipoGroupCloudError.invalidRequest {}
+        print("PASS: group client permissions, wire and immutable aggregate")
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            (root / "Group.swift").write_text(group)
+            (root / "Runner.swift").write_text(harness)
+            binary = root / "group"
+            result = subprocess.run([swiftc, "-swift-version", "5", "-parse-as-library", "-o", str(binary),
+                str(root / "Group.swift"), str(root / "Runner.swift")],
+                capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS: group client permissions", result.stdout)

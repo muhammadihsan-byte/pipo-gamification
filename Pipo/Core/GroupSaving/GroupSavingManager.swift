@@ -166,3 +166,134 @@ struct GroupSavingManager {
         return contribution
     }
 }
+
+// MARK: - Group V1 server contract (staging only, no local-plan migration)
+enum PipoGroupCloudError: Error, Equatable {
+    case invalidRequest
+    case invalidSnapshot
+    case accountChanged
+}
+
+struct PipoGroupCloudSnapshot: Decodable, Equatable, Sendable {
+    struct Member: Decodable, Equatable, Sendable {
+        let userID: UUID
+        let role: String
+        let state: String
+        enum CodingKeys: String, CodingKey {
+            case userID = "user_id"
+            case role, state
+        }
+    }
+
+    struct Contribution: Decodable, Equatable, Sendable {
+        let id: UUID
+        let memberID: UUID
+        let amountMinor: Int64
+        let createdAt: String
+        enum CodingKeys: String, CodingKey {
+            case id
+            case memberID = "member_id"
+            case amountMinor = "amount_minor"
+            case createdAt = "created_at"
+        }
+    }
+
+    static let maximumMinor: Int64 = 9_999_999_999_999
+    let id: UUID
+    let title: String
+    let creatorID: UUID
+    let currencyCode: String
+    let targetMinor: Int64
+    let status: String
+    let members: [Member]
+    let recordedMinor: Int64
+    let contributions: [Contribution]
+    enum CodingKeys: String, CodingKey {
+        case id, title, status, members, contributions
+        case creatorID = "creator_id"
+        case currencyCode = "currency_code"
+        case targetMinor = "target_minor"
+        case recordedMinor = "recorded_minor"
+    }
+
+    func validate(planID: UUID, ownerID: UUID) throws {
+        guard id == planID, currencyCode == "IDR",
+              !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              title.count <= 120, (1...Self.maximumMinor).contains(targetMinor),
+              ["active","paused","completed","archived"].contains(status),
+              members.count <= 10_000, contributions.count <= 10_000,
+              recordedMinor >= 0 else { throw PipoGroupCloudError.invalidSnapshot }
+        var accepted = Set<UUID>(), memberIDs = Set<UUID>(), eventIDs = Set<UUID>()
+        for member in members {
+            guard memberIDs.insert(member.userID).inserted,
+                  ["creator","member"].contains(member.role),
+                  ["pending","accepted","declined","revoked"].contains(member.state),
+                  (member.role == "creator") == (member.userID == creatorID),
+                  member.userID != creatorID || member.state == "accepted",
+                  ownerID == creatorID || member.state == "accepted"
+            else { throw PipoGroupCloudError.invalidSnapshot }
+            if member.state == "accepted" { accepted.insert(member.userID) }
+        }
+        guard accepted.contains(ownerID), accepted.contains(creatorID)
+        else { throw PipoGroupCloudError.invalidSnapshot }
+        var total: Int64 = 0
+        for item in contributions {
+            guard eventIDs.insert(item.id).inserted, accepted.contains(item.memberID),
+                  (1...Self.maximumMinor).contains(item.amountMinor)
+            else { throw PipoGroupCloudError.invalidSnapshot }
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if iso.date(from: item.createdAt) == nil {
+                iso.formatOptions = [.withInternetDateTime]
+                guard iso.date(from: item.createdAt) != nil else { throw PipoGroupCloudError.invalidSnapshot }
+            }
+            let (next, overflow) = total.addingReportingOverflow(item.amountMinor)
+            guard !overflow else { throw PipoGroupCloudError.invalidSnapshot }
+            total = next
+        }
+        guard total == recordedMinor else { throw PipoGroupCloudError.invalidSnapshot }
+    }
+}
+
+struct PipoGroupCloudInvite: Decodable, Equatable, Sendable {
+    let planID: UUID
+    let title: String
+    let creatorID: UUID
+    enum CodingKeys: String, CodingKey {
+        case planID = "plan_id"
+        case title
+        case creatorID = "creator_id"
+    }
+}
+
+struct PipoGroupCreateRequest: Encodable, Sendable {
+    let p_id: UUID
+    let p_title: String
+    let p_currency: String
+    let p_target: Int64
+
+    init(id: UUID, title: String, targetMinor: Int64) throws {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 120,
+              (1...PipoGroupCloudSnapshot.maximumMinor).contains(targetMinor)
+        else { throw PipoGroupCloudError.invalidRequest }
+        p_id = id; p_title = clean; p_currency = "IDR"; p_target = targetMinor
+    }
+}
+
+struct PipoGroupContributionRequest: Encodable, Sendable {
+    let p_plan: UUID
+    let p_id: UUID
+    let p_amount: Int64
+
+    init(planID: UUID, eventID: UUID, amountMinor: Int64) throws {
+        guard (1...PipoGroupCloudSnapshot.maximumMinor).contains(amountMinor)
+        else { throw PipoGroupCloudError.invalidRequest }
+        p_plan = planID; p_id = eventID; p_amount = amountMinor
+    }
+}
+
+struct PipoGroupRespondRequest: Encodable, Sendable {
+    let p_plan: UUID
+    let p_accept: Bool
+}
