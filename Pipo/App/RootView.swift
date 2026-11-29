@@ -2,6 +2,9 @@ import SwiftData
 import Supabase
 import SwiftUI
 import WidgetKit
+import UserNotifications
+import UIKit
+import Combine
 
 @MainActor
 struct RootView: View {
@@ -10,6 +13,11 @@ struct RootView: View {
     @State private var subscriptionManager: SubscriptionManager
     @State private var storeKitManager: StoreKitManager
     @State private var supabaseService: SupabaseService?
+    @State private var reminderRevision = 0
+    @State private var reminderMessage = ""
+    @State private var reminderPermissionError = ""
+    @State private var reminderPermissionPending = false
+    @State private var reminderDriver = PipoLocalReminderDriver()
     @State private var choosingPlan = false
     @State private var showingAccountDeletion = false
     @State private var isDeletingAccount = false
@@ -85,6 +93,17 @@ struct RootView: View {
             )
         )
         _subscriptionManager = State(initialValue: SubscriptionManager())
+        #if DEBUG
+        // Synthetic UI QA must never construct a live backend client, even
+        // if runner credentials or a cached SDK session exist. This protects
+        // every future callback, not only the known saving upload paths.
+        if qaSignedIn || args.contains("-pipo-auth-qa") {
+            _supabaseService = State(initialValue: nil)
+            _storeKitManager = State(initialValue: StoreKitManager())
+            supabaseConfigurationError = "Backend disabled in synthetic QA."
+            return
+        }
+        #endif
         do {
             let service = try SupabaseService.fromEnvironment()
             _supabaseService = State(initialValue: service)
@@ -164,6 +183,20 @@ struct RootView: View {
                 }
             }
         }
+        .task(id: reminderRefreshInput) {
+            guard !remindersAreSyntheticQA else { return }
+            let input = reminderRefreshInput
+            // Account changes must clear pending reminders even during a
+            // transient recovery/sign-out state; ordinary backgrounding
+            // leaves valid previously scheduled notifications in place.
+            guard input.active || input.owner == nil else { return }
+            let message = await reminderDriver.refresh(input)
+            guard !Task.isCancelled, reminderOwner == input.owner else { return }
+            reminderMessage = message
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            reminderRevision &+= 1
+        }
         .onChange(of: authStateManager.authState) { _, authState in
             if authState == .unauthenticated {
                 navigationManager.resetAccountContext()
@@ -182,6 +215,8 @@ struct RootView: View {
             // BEFORE exposing the new account's dashboard.
             navigationManager.resetAccountContext()
             if !isDeletingAccount { noticeMessage = nil }
+            reminderMessage = ""
+            reminderPermissionError = ""
             // Entitlements from account A must not remain usable by account B
             // while B's StoreKit profile restoration is pending.
             subscriptionManager.updateEntitlements(
@@ -359,6 +394,89 @@ struct RootView: View {
         }
     }
 
+    private var remindersAreSyntheticQA: Bool {
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        return ["-pipo-auth-qa", "-pipo-visual-qa", "-pipo-account-qa",
+                "-pipo-dashboard-qa", "-pipo-global-currency-qa",
+                "-pipo-onboarding-qa", "-pipo-onboarding-qa-returning"].contains(where: { args.contains($0) })
+        #else
+        return false
+        #endif
+    }
+
+    private var reminderOwner: UUID? {
+        guard authStateManager.authState == .authenticated,
+              !isDeletingAccount, !isRecoveringSession, !isSigningOut
+        else { return nil }
+        return authStateManager.userID
+    }
+
+    private var reminderPreference: PipoReminderPreference {
+        _ = reminderRevision
+        guard let owner = reminderOwner else { return .disabled }
+        return PipoReminderPreferenceStore.load(for: owner)
+    }
+
+    private var reminderRefreshInput: PipoReminderRefreshInput {
+        let owner = reminderOwner, preference = reminderPreference
+        let now = Date()
+        let calendar = Calendar.current
+        var desired: [PipoReminderPlan] = []
+        if let owner, preference.enabled, !remindersAreSyntheticQA {
+            let personal = AccountScope.visibleGoals(localGoals, userID: owner).filter { !$0.isGroupGoal }
+            let history = AccountScope.visibleTransactions(localTransactions, goals: personal, userID: owner)
+            for goal in personal {
+                guard let target = goal.exactTargetMinor.flatMap({ Int(exactly: $0) }) else { continue }
+                if let plan = PipoReminderPlan.next(ownerID: owner, authenticatedOwnerID: owner,
+                    goalID: goal.id, active: goal.canRecordSaving, optedIn: true, rhythm: goal.rhythm,
+                    targetMinor: target, startDate: goal.startDate, targetDate: goal.targetDate,
+                    preferredDay: goal.preferredSavingDay, hour: preference.hour, minute: preference.minute,
+                    lastSavingDate: history.filter { $0.goalId == goal.id }.map(\.date).max(),
+                    now: now, calendar: calendar) {
+                    desired.append(plan)
+                }
+            }
+        }
+        return .init(owner: owner, enabled: preference.enabled,
+            desired: desired.sorted { $0.identifier < $1.identifier },
+            active: scenePhase == .active, revision: reminderRevision)
+    }
+
+    private func setReminderEnabled(_ enabled: Bool) {
+        guard let owner = reminderOwner, !remindersAreSyntheticQA, !reminderPermissionPending else { return }
+        let old = reminderPreference
+        reminderPermissionError = ""
+        if !enabled {
+            PipoReminderPreferenceStore.save(.init(enabled: false, hour: old.hour, minute: old.minute), for: owner)
+            reminderRevision &+= 1
+            return
+        }
+        reminderPermissionPending = true
+        Task {
+            defer { reminderPermissionPending = false }
+            do {
+                // Only the user's explicit Profile toggle reaches this call.
+                let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+                guard reminderOwner == owner else { return }
+                PipoReminderPreferenceStore.save(.init(enabled: granted, hour: old.hour, minute: old.minute), for: owner)
+                reminderPermissionError = granted ? "" : "Allow notifications in iOS Settings, then try again."
+                reminderRevision &+= 1
+            } catch {
+                guard reminderOwner == owner else { return }
+                reminderPermissionError = "Couldn't enable reminders. Please try again."
+            }
+        }
+    }
+
+    private func setReminderTime(_ date: Date) {
+        guard let owner = reminderOwner, !remindersAreSyntheticQA, !reminderPermissionPending else { return }
+        let time = Calendar.current.dateComponents([.hour, .minute], from: date)
+        guard let hour = time.hour, let minute = time.minute else { return }
+        PipoReminderPreferenceStore.save(.init(enabled: reminderPreference.enabled, hour: hour, minute: minute), for: owner)
+        reminderRevision &+= 1
+    }
+
     private var onboardingView: some View {
         OnboardingContainerView(ownerUserID: authStateManager.userID) { personalization in
             if isOnboardingQA {
@@ -406,6 +524,12 @@ struct RootView: View {
                 showingAccountDeletion = true
             },
             onSignOut: signOutCurrentAccount,
+            reminderPreference: reminderPreference,
+            reminderMessage: reminderPermissionError.isEmpty ? reminderMessage : reminderPermissionError,
+            reminderPermissionPending: reminderPermissionPending,
+            remindersAvailable: !remindersAreSyntheticQA,
+            onReminderToggle: setReminderEnabled,
+            onReminderTime: setReminderTime,
             onSavingCompleted: { transaction, goal, xpEarned, streakDays, badges, firstSparkEligible in
                 guard !isDeletingAccount,
                       let userID = authStateManager.userID,
@@ -463,6 +587,8 @@ struct RootView: View {
         // the deleted ID so cleanup can retry offline on the next launch.
         AccountDeletionLocalData.markServerDeleted(userID)
         storeKitManager.discardDeletedAccountPurchaseContext(userID)
+        PipoReminderPreferenceStore.delete(for: userID)
+        reminderRevision &+= 1
         var localCleanupFailure: Error?
         do {
             try AccountDeletionLocalData.complete(for: userID, in: modelContext)
@@ -802,5 +928,76 @@ struct RootView_Previews: PreviewProvider {
             for: [PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self],
             inMemory: true
         )
+    }
+}
+
+// Serializes OS notification mutations across overlapping SwiftUI tasks.
+// No live backend calls, no goal titles/amounts in delivered notifications.
+@MainActor
+private final class PipoLocalReminderDriver {
+    private var generation: UInt64 = 0
+    private var tail: Task<String, Never>?
+
+    func refresh(_ input: PipoReminderRefreshInput) async -> String {
+        generation &+= 1
+        let ticket = generation
+        let previous = tail
+        let work = Task { @MainActor in
+            _ = await previous?.value
+            guard ticket == self.generation else { return "" }
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            guard ticket == self.generation else { return "" }
+            let permission = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            let pending = await center.pendingNotificationRequests()
+            guard ticket == self.generation else { return "" }
+            let existing = pending.filter { $0.identifier.hasPrefix("pipo.reminder.") }.map { request in
+                PipoReminderPlan(identifier: request.identifier,
+                    fireDate: (request.trigger as? UNCalendarNotificationTrigger)?.nextTriggerDate() ?? .distantPast)
+            }
+            let plan = PipoReminderReconciliation.prepare(owner: input.owner, optedIn: input.enabled,
+                permissionGranted: permission, desired: input.desired, existing: existing, now: Date())
+            center.removePendingNotificationRequests(withIdentifiers: plan.cancel)
+            let delivered = await center.deliveredNotifications()
+            guard ticket == self.generation else { return "" }
+            let prefix = input.owner.map { "pipo.reminder." + $0.uuidString.lowercased() + "." }
+            let obsolete = delivered.map { $0.request.identifier }.filter { id in
+                guard id.hasPrefix("pipo.reminder.") else { return false }
+                guard input.enabled, permission, let prefix else { return true }
+                return !id.hasPrefix(prefix)
+            }
+            center.removeDeliveredNotifications(withIdentifiers: obsolete)
+            guard input.enabled, permission else {
+                return input.enabled ? "Reminders are blocked by iOS Settings." : ""
+            }
+            var failed = false
+            for item in plan.schedule {
+                guard ticket == self.generation else { return "" }
+                // A delayed task never schedules an already-expired reminder.
+                guard item.fireDate > Date() else { continue }
+                let content = UNMutableNotificationContent()
+                content.title = "A little saving moment"
+                content.body = "Ready for another little step?"
+                content.sound = .default
+                var calendar = Calendar.current
+                calendar.timeZone = TimeZone.current
+                let components = calendar.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute, .second], from: item.fireDate)
+                let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+                do {
+                    try await center.add(UNNotificationRequest(identifier: item.identifier, content: content, trigger: trigger))
+                    // A newer generation will always run after this task.
+                    if ticket != self.generation {
+                        center.removePendingNotificationRequests(withIdentifiers: [item.identifier])
+                        return ""
+                    }
+                } catch { failed = true }
+            }
+            if failed { return "Some reminders couldn't be scheduled. Open Pipo to retry." }
+            return input.desired.isEmpty ? "No upcoming scheduled personal goals." : "Reminders set for your next scheduled saves."
+        }
+        tail = work
+        let result = await work.value
+        if ticket == generation { tail = nil }
+        return result
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import Supabase
+import SwiftData
 
 /// Social providers are intentionally not offered until Apple token
 /// revocation, credentials and real-device provider QA are all complete.
@@ -323,7 +324,7 @@ struct SavingLedgerCloudContribution: Decodable, Sendable {
     }
 }
 
-struct SavingLedgerCloudAdjustment: Decodable, Sendable {
+struct SavingLedgerCloudAdjustment: Codable, Equatable, Sendable {
     let id: UUID
     let goalID: UUID
     let userID: UUID
@@ -331,6 +332,8 @@ struct SavingLedgerCloudAdjustment: Decodable, Sendable {
     let amount: Double
     let correctsEventID: UUID?
     let createdAt: String
+    var correctedAmount: Double? = nil
+    var note: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, kind, amount
@@ -338,6 +341,8 @@ struct SavingLedgerCloudAdjustment: Decodable, Sendable {
         case userID = "user_id"
         case correctsEventID = "corrects_event_id"
         case createdAt = "created_at"
+        case correctedAmount = "corrected_amount"
+        case note
     }
 }
 
@@ -798,7 +803,77 @@ enum SavingPlanBudgetV2JournalError: Error, Equatable {
     case invalidTransition
     case unverifiedReadback
     case userDecisionRequired
+    case localNotReady
 }
+
+/// Canonical local plan fields only; never includes contributions, XP,
+/// photos, lifecycle, account preferences or other unrelated metadata.
+/// Sorted UUIDs avoid relying on SwiftData relationship iteration order.
+struct SavingPlanBudgetV2LocalProjection: Codable, Equatable, Sendable {
+    let ownerID: UUID
+    let goalID: UUID
+    let currencyCode: String
+    let targetMinor: Int64
+    let targetDate: String
+    let rhythm: String
+    let preferredDay: Int?
+    let overrideMinor: Int64?
+    let items: [SavingPlanBudgetV2Item]
+
+    init(ownerID: UUID, goalID: UUID, currencyCode: String, targetMinor: Int64,
+         targetDate: String, rhythm: String, preferredDay: Int?,
+         overrideMinor: Int64?, items: [SavingPlanBudgetV2Item]) throws {
+        self.ownerID = ownerID
+        self.goalID = goalID
+        self.currencyCode = currencyCode
+        self.targetMinor = targetMinor
+        self.targetDate = targetDate
+        self.rhythm = rhythm
+        self.preferredDay = preferredDay
+        self.overrideMinor = overrideMinor
+        self.items = items.sorted { $0.id.uuidString < $1.id.uuidString }
+        try validate()
+    }
+
+    func validate() throws {
+        guard currencyCode == currencyCode.uppercased(), PipoGoalCurrency.isSupported(currencyCode),
+              targetMinor > 0,
+              PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(targetMinor, code: currencyCode),
+                                           code: currencyCode) == targetMinor,
+              ISO8601DateFormatter().date(from: targetDate) != nil,
+              ["daily","weekly","biWeekly","monthly","flexible"].contains(rhythm),
+              preferredDay == nil || (1...31).contains(preferredDay!),
+              items.count <= 64,
+              Set(items.map(\.id)).count == items.count,
+              items == items.sorted(by: { $0.id.uuidString < $1.id.uuidString }),
+              items.allSatisfy({ item in
+                  !item.title.isEmpty && item.title.count <= 80
+                    && item.title == item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    && PipoGoalCurrency.minorUnits(item.amount, code: currencyCode) != nil
+              })
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        if let overrideMinor {
+            guard overrideMinor > 0,
+                  PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(overrideMinor, code: currencyCode),
+                                               code: currencyCode) == overrideMinor
+            else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        }
+    }
+
+    static func desired(_ request: SavingPlanBudgetV2Request) throws -> Self {
+        guard let target = PipoGoalCurrency.minorUnits(request.targetAmount, code: request.currencyCode)
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        let future = request.plannedContributionOverride.flatMap {
+            PipoGoalCurrency.minorUnits($0, code: request.currencyCode)
+        }
+        return try .init(ownerID: request.expectedOwnerID, goalID: request.goalID,
+            currencyCode: request.currencyCode, targetMinor: target, targetDate: request.targetDate,
+            rhythm: request.rhythm, preferredDay: request.preferredSavingDay,
+            overrideMinor: future, items: request.items)
+    }
+}
+
+
 
 struct SavingPlanBudgetV2CloudSnapshot: Decodable, Sendable {
     let status: String
@@ -871,6 +946,7 @@ struct PendingSavingPlanBudgetV2Intent: Codable, Equatable, Sendable {
         case staged          // Original request retained across timeout/relaunch
         case acknowledged    // Receipt checked; still need FRESH cloud read
         case verified        // Cloud read checked; local SwiftData NOT merged
+        case reconciled      // Exact local plan persisted and freshly verified
         case conflicted      // Must obtain explicit decision on stale edit
         case discarded       // Durable terminal UUID tombstone after decision
     }
@@ -890,6 +966,7 @@ struct PendingSavingPlanBudgetV2Intent: Codable, Equatable, Sendable {
     let createdAt: Date
     var state: State
     var responseRevision: Int64?
+    var localBaseline: SavingPlanBudgetV2LocalProjection?
 
     init(request: SavingPlanBudgetV2Request, ownerID: UUID,
          createdAt: Date = .now) throws {
@@ -954,12 +1031,21 @@ struct PendingSavingPlanBudgetV2Intent: Codable, Equatable, Sendable {
                   reconstructed.items == budget,
                   reconstructed.budgetImportConfirmed == budgetImportConfirmed
             else { throw SavingPlanBudgetV2JournalError.invalidJournal }
+            if let localBaseline {
+                try localBaseline.validate()
+                guard localBaseline.ownerID == ownerID, localBaseline.goalID == goalID,
+                      localBaseline.currencyCode == currencyCode
+                else { throw SavingPlanBudgetV2JournalError.invalidJournal }
+            }
+            if state == .reconciled && localBaseline == nil {
+                throw SavingPlanBudgetV2JournalError.invalidJournal
+            }
             switch state {
             case .staged:
                 guard responseRevision == nil else {
                     throw SavingPlanBudgetV2JournalError.invalidJournal
                 }
-            case .acknowledged, .verified:
+            case .acknowledged, .verified, .reconciled:
                 guard responseRevision == expectedRevision + 1 else {
                     throw SavingPlanBudgetV2JournalError.invalidJournal
                 }
@@ -1021,7 +1107,7 @@ final class SavingPlanBudgetV2IntentJournal {
             guard ids.insert(entry.requestID).inserted else {
                 throw SavingPlanBudgetV2JournalError.invalidJournal
             }
-            if entry.state != .discarded {
+            if entry.state != .discarded && entry.state != .reconciled {
                 guard activeGoals.insert(entry.goalID).inserted else {
                     throw SavingPlanBudgetV2JournalError.invalidJournal
                 }
@@ -1032,7 +1118,7 @@ final class SavingPlanBudgetV2IntentJournal {
     }
 
     func pending(for ownerID: UUID) throws -> [PendingSavingPlanBudgetV2Intent] {
-        try all(for: ownerID).filter { $0.state != .discarded }
+        try all(for: ownerID).filter { $0.state != .discarded && $0.state != .reconciled }
     }
 
     /// Staging must precede network I/O; an exact retry keeps the UUID and
@@ -1051,7 +1137,7 @@ final class SavingPlanBudgetV2IntentJournal {
             return previous
         }
         guard !entries.contains(where: {
-            $0.goalID == request.goalID && $0.state != .discarded
+            $0.goalID == request.goalID && $0.state != .discarded && $0.state != .reconciled
         }) else { throw SavingPlanBudgetV2JournalError.goalAlreadyPending }
         guard entries.count < maximumEntries else {
             throw SavingPlanBudgetV2JournalError.tooManyIntents
@@ -1062,6 +1148,45 @@ final class SavingPlanBudgetV2IntentJournal {
         entries.append(pending)
         try persist(entries, for: ownerID)
         return pending
+    }
+
+    /// Capture the reviewed local baseline BEFORE network delivery. Never
+    /// replace it after a receipt, conflict or relaunch.
+    func recordLocalBaseline(_ baseline: SavingPlanBudgetV2LocalProjection,
+                             request: SavingPlanBudgetV2Request, ownerID: UUID) throws {
+        try baseline.validate()
+        guard baseline.ownerID == ownerID, baseline.goalID == request.goalID,
+              baseline.currencyCode == request.currencyCode,
+              request.expectedOwnerID == ownerID
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        _ = try stage(request, ownerID: ownerID)
+        var entries = try all(for: ownerID)
+        guard let i = entries.firstIndex(where: { $0.requestID == request.requestID })
+        else { throw SavingPlanBudgetV2JournalError.unknownIntent }
+        if let existing = entries[i].localBaseline {
+            guard existing == baseline else { throw SavingPlanBudgetV2JournalError.localNotReady }
+            return
+        }
+        guard entries[i].state == .staged else { throw SavingPlanBudgetV2JournalError.invalidTransition }
+        entries[i].localBaseline = baseline
+        try persist(entries, for: ownerID)
+    }
+
+    /// The caller reads the persisted model through a fresh context; the
+    /// journal validates the entire expected local projection and retains
+    /// the terminal UUID tombstone. Never mark a mismatched save complete.
+    func recordLocalCommit(_ local: SavingPlanBudgetV2LocalProjection,
+                           requestID: UUID, ownerID: UUID) throws {
+        var entries = try all(for: ownerID)
+        guard let i = entries.firstIndex(where: { $0.requestID == requestID })
+        else { throw SavingPlanBudgetV2JournalError.unknownIntent }
+        guard entries[i].state == .verified || entries[i].state == .reconciled,
+              entries[i].localBaseline != nil,
+              local == (try SavingPlanBudgetV2LocalProjection.desired(entries[i].checkedRequest(for: ownerID)))
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        if entries[i].state == .reconciled { return }
+        entries[i].state = .reconciled
+        try persist(entries, for: ownerID)
     }
 
     /// Caller must validate Auth before AND after the awaited RPC, and pass
@@ -1165,6 +1290,64 @@ final class SavingPlanBudgetV2IntentJournal {
         #else
         try data.write(to: fileURL(for: ownerID), options: [.atomic])
         #endif
+    }
+}
+
+// MARK: - #80 staged remote submission orchestration
+// A verified cloud readback is NOT a local SwiftData save. The production UI
+// remains review-only and no normal build defines the staging flag.
+@MainActor
+enum SavingPlanBudgetV2Submission {
+    static func reconcile(
+        request: SavingPlanBudgetV2Request,
+        journal: SavingPlanBudgetV2IntentJournal,
+        currentOwner: () -> UUID?,
+        apply: (SavingPlanBudgetV2Request) async throws -> SavingPlanBudgetV2WireResponse,
+        read: (UUID) async throws -> SavingPlanBudgetV2CloudSnapshot
+    ) async throws -> PendingSavingPlanBudgetV2Intent.State {
+        let owner = request.expectedOwnerID
+        func checkOwner() throws {
+            try Task.checkCancellation()
+            guard currentOwner() == owner else {
+                throw SavingPlanBudgetV2JournalError.accountChanged
+            }
+        }
+        func intent() throws -> PendingSavingPlanBudgetV2Intent {
+            guard let entry = try journal.all(for: owner).first(where: {
+                $0.requestID == request.requestID
+            }) else { throw SavingPlanBudgetV2JournalError.unknownIntent }
+            return entry
+        }
+        try checkOwner()
+        var entry = try journal.stage(request, ownerID: owner)
+        switch entry.state {
+        case .discarded:
+            throw SavingPlanBudgetV2JournalError.invalidTransition
+        case .reconciled:
+            return .reconciled // Terminal UUID; never resend.
+        case .conflicted:
+            return .conflicted
+        case .staged:
+            // The durable exact UUID and payload exist before network I/O.
+            // A timeout leaves the request staged; explicit retry reuses it.
+            let response = try await apply(try entry.checkedRequest(for: owner))
+            try checkOwner()
+            try journal.recordVerifiedResponse(response, requestID: request.requestID,
+                ownerID: owner, authenticatedOwnerID: owner)
+            entry = try intent()
+        case .acknowledged, .verified:
+            break // Never issue another write after a receipt.
+        }
+        if entry.state == .conflicted { return .conflicted }
+        guard entry.state == .acknowledged || entry.state == .verified else {
+            throw SavingPlanBudgetV2JournalError.invalidTransition
+        }
+        try checkOwner()
+        let snapshot = try await read(request.goalID)
+        try checkOwner()
+        try journal.recordAuthenticatedCurrentReadback(snapshot,
+            requestID: request.requestID, ownerID: owner, authenticatedOwnerID: owner)
+        return try intent().state
     }
 }
 
@@ -1328,6 +1511,217 @@ struct SavingGoalAuthoritativeCloudRow: Decodable, Sendable {
         case preferredSavingDay = "preferred_saving_day"
         case plannedContributionOverride = "planned_contribution_override"
         case planRevision = "plan_revision"
+    }
+}
+
+/// Bounded account inventory for recovery review. This is not proof of a
+/// complete account backup: profile, groups, photos, lifecycle and history
+/// are intentionally not inferred from goal metadata. No local data changes.
+enum SavingAccountRecoveryInventoryError: Error, Equatable {
+    case accountChanged
+    case tooManyGoals
+    case invalidMetadata
+    case duplicateGoal
+    case conflictingLocalOwner
+}
+
+struct SavingAccountRecoveryInventory {
+    struct LocalIdentity {
+        let goalID: UUID
+        let ownerID: UUID?
+        let isGroup: Bool
+    }
+    struct Candidate {
+        let metadata: SavingGoalAuthoritativeCloudRow
+        let targetMinor: Int64
+        let startDate: Date
+        let targetDate: Date
+        let plannedMinor: Int64?
+    }
+    let cloudOnly: [Candidate]
+    let sharedIDs: [UUID]
+    let localOnlyIDs: [UUID]
+
+    static func prepare(owner: UUID, authenticatedOwner: UUID?,
+                        remote: [SavingGoalAuthoritativeCloudRow],
+                        local: [LocalIdentity]) throws -> Self {
+        guard authenticatedOwner == owner else { throw SavingAccountRecoveryInventoryError.accountChanged }
+        guard remote.count <= 500, local.count <= 10_000 else {
+            throw SavingAccountRecoveryInventoryError.tooManyGoals
+        }
+        var remoteIDs = Set<UUID>(), localIDs = Set<UUID>()
+        let localPersonal = local.filter { $0.ownerID == owner && !$0.isGroup }
+        for item in localPersonal {
+            guard localIDs.insert(item.goalID).inserted else { throw SavingAccountRecoveryInventoryError.duplicateGoal }
+        }
+        func parse(_ value: String) -> Date? {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: value) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter.date(from: value)
+        }
+        var missing = [Candidate](), shared = [UUID]()
+        for row in remote {
+            guard row.ownerID == owner, row.planRevision >= 0,
+                  row.currencyCode == row.currencyCode.uppercased(),
+                  let target = PipoGoalCurrency.minorUnits(row.targetAmount, code: row.currencyCode),
+                  target > 0, let start = parse(row.startDate), let due = parse(row.targetDate)
+            else { throw SavingAccountRecoveryInventoryError.invalidMetadata }
+            guard remoteIDs.insert(row.goalID).inserted else { throw SavingAccountRecoveryInventoryError.duplicateGoal }
+            let matches = local.filter { $0.goalID == row.goalID }
+            guard matches.count <= 1, matches.allSatisfy({ $0.ownerID == owner && !$0.isGroup })
+            else { throw SavingAccountRecoveryInventoryError.conflictingLocalOwner }
+            let planned = row.plannedContributionOverride.flatMap {
+                PipoGoalCurrency.minorUnits($0, code: row.currencyCode)
+            }
+            guard row.plannedContributionOverride == nil || (planned ?? 0) > 0
+            else { throw SavingAccountRecoveryInventoryError.invalidMetadata }
+            // Reuse the existing canonical currency and scheduling contract.
+            let checked = try SavingGoalCreateOnlyRequest(goalID: row.goalID, ownerID: owner,
+                title: row.title, category: row.category, customCategory: row.customCategory,
+                targetMinorUnits: target, currencyCode: row.currencyCode, startDate: start,
+                targetDate: due, rhythm: row.rhythm, preferredSavingDay: row.preferredSavingDay,
+                plannedContributionMinorUnits: planned)
+            guard checked.title == row.title, checked.customCategory == row.customCategory
+            else { throw SavingAccountRecoveryInventoryError.invalidMetadata }
+            if localIDs.contains(row.goalID) { shared.append(row.goalID) }
+            else { missing.append(.init(metadata: row, targetMinor: target, startDate: start,
+                                        targetDate: due, plannedMinor: planned)) }
+        }
+        let order: (UUID, UUID) -> Bool = { $0.uuidString < $1.uuidString }
+        return .init(cloudOnly: missing.sorted { order($0.metadata.goalID, $1.metadata.goalID) },
+                     sharedIDs: shared.sorted(by: order),
+                     localOnlyIDs: localIDs.subtracting(remoteIDs).sorted(by: order))
+    }
+}
+
+/// Exact-currency, contribution-only recovery from the same atomic RPC.
+/// A distinct DTO keeps the existing IDR-only adjustment client unchanged.
+/// No exchange rates, Double accumulation or implicit adjustment migration.
+struct SavingExactContributionSnapshot: Decodable, Sendable {
+    struct Row: Decodable, Sendable {
+        let id: UUID
+        let goalID: UUID
+        let userID: UUID
+        let amount: Decimal
+        let xpEarned: Int
+        let date: String
+        enum CodingKeys: String, CodingKey {
+            case id, amount, date
+            case goalID = "goal_id"
+            case userID = "user_id"
+            case xpEarned = "xp_earned"
+        }
+    }
+    struct AdjustmentMarker: Decodable, Sendable { let id: UUID }
+    let goalID: UUID
+    let userID: UUID
+    let currencyCode: String
+    let contributions: [Row]
+    let adjustments: [AdjustmentMarker]
+    enum CodingKeys: String, CodingKey {
+        case goalID = "goal_id"
+        case userID = "user_id"
+        case currencyCode = "currency_code"
+        case contributions, adjustments
+    }
+}
+
+enum SavingExactRecoveryError: Error, Equatable {
+    case accountChanged
+    case invalidSnapshot
+    case adjustmentReviewRequired
+    case invalidAmount
+    case invalidDate
+    case duplicateEvent
+    case conflictingLocalEvent
+}
+
+struct SavingExactRecoveryPreview: Equatable {
+    struct Entry: Equatable {
+        let id: UUID
+        let goalID: UUID
+        let ownerID: UUID
+        let currencyCode: String
+        let minor: Int64
+        let xp: Int
+        let date: Date
+    }
+    let remoteOnly: [Entry]
+    let localOnly: [Entry]
+    let matchedIDs: [UUID]
+    let verifiedRemoteMinor: Int64
+    let unionMinor: Int64
+    let historicalXP: Int
+
+    static func prepare(goalID: UUID, owner: UUID, authenticatedOwner: UUID?,
+                        currency: String, remote: SavingExactContributionSnapshot,
+                        local: [Entry]) throws -> Self {
+        guard authenticatedOwner == owner else { throw SavingExactRecoveryError.accountChanged }
+        guard remote.goalID == goalID, remote.userID == owner,
+              currency == currency.uppercased(), PipoGoalCurrency.isSupported(currency),
+              remote.currencyCode == currency,
+              remote.contributions.count <= 10_000, local.count <= 10_000
+        else { throw SavingExactRecoveryError.invalidSnapshot }
+        guard remote.adjustments.isEmpty else { throw SavingExactRecoveryError.adjustmentReviewRequired }
+        func parse(_ date: String) throws -> Date {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let instant = formatter.date(from: date) { return instant }
+            formatter.formatOptions = [.withInternetDateTime]
+            guard let instant = formatter.date(from: date) else { throw SavingExactRecoveryError.invalidDate }
+            return instant
+        }
+        func validate(_ entry: Entry) throws {
+            guard entry.goalID == goalID, entry.ownerID == owner, entry.currencyCode == currency,
+                  entry.minor > 0, entry.xp >= 0, entry.date.timeIntervalSince1970.isFinite,
+                  PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(entry.minor, code: currency),
+                                              code: currency) == entry.minor
+            else { throw SavingExactRecoveryError.invalidSnapshot }
+        }
+        var byRemote = [UUID: Entry](), byLocal = [UUID: Entry]()
+        var cloudMinor: Int64 = 0, cloudXP = 0
+        for row in remote.contributions {
+            guard let minor = PipoGoalCurrency.minorUnits(row.amount, code: currency)
+            else { throw SavingExactRecoveryError.invalidAmount }
+            let entry = Entry(id: row.id, goalID: row.goalID, ownerID: row.userID,
+                              currencyCode: currency, minor: minor, xp: row.xpEarned,
+                              date: try parse(row.date))
+            try validate(entry)
+            guard byRemote.updateValue(entry, forKey: entry.id) == nil else { throw SavingExactRecoveryError.duplicateEvent }
+            let (sum, overflow) = cloudMinor.addingReportingOverflow(minor)
+            let (xp, xpOverflow) = cloudXP.addingReportingOverflow(entry.xp)
+            guard !overflow, !xpOverflow,
+                  PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(sum, code: currency),
+                                              code: currency) == sum
+            else { throw SavingExactRecoveryError.invalidAmount }
+            cloudMinor = sum; cloudXP = xp
+        }
+        var union = cloudMinor, xp = cloudXP
+        let timestamp = ISO8601DateFormatter()
+        for entry in local {
+            try validate(entry)
+            guard byLocal.updateValue(entry, forKey: entry.id) == nil else { throw SavingExactRecoveryError.duplicateEvent }
+            if let other = byRemote[entry.id] {
+                guard other.minor == entry.minor, other.xp == entry.xp,
+                      timestamp.string(from: other.date) == timestamp.string(from: entry.date)
+                else { throw SavingExactRecoveryError.conflictingLocalEvent }
+            } else {
+                let (sum, overflow) = union.addingReportingOverflow(entry.minor)
+                let (nextXP, xpOverflow) = xp.addingReportingOverflow(entry.xp)
+                guard !overflow, !xpOverflow,
+                      PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(sum, code: currency),
+                                                  code: currency) == sum
+                else { throw SavingExactRecoveryError.invalidAmount }
+                union = sum; xp = nextXP
+            }
+        }
+        let order: (Entry, Entry) -> Bool = { $0.id.uuidString < $1.id.uuidString }
+        return .init(remoteOnly: byRemote.values.filter { byLocal[$0.id] == nil }.sorted(by: order),
+                     localOnly: byLocal.values.filter { byRemote[$0.id] == nil }.sorted(by: order),
+                     matchedIDs: byRemote.keys.filter { byLocal[$0] != nil }.sorted { $0.uuidString < $1.uuidString },
+                     verifiedRemoteMinor: cloudMinor, unionMinor: union, historicalXP: xp)
     }
 }
 
@@ -2543,11 +2937,11 @@ final class MoneyOutIntentJournal {
         try persist(entries, ownerID: ownerID)
     }
 
-    /// Readback must include the exact server adjustment before the local
-    /// delivery intent can be discarded. The returned snapshot is still
-    /// read-only; local goal balances are NOT automatically overwritten.
+    /// Readback proves the cloud adjustment, not a local persistence commit.
+    /// Keep the acknowledged intent until a separately verified SwiftData
+    /// reconciliation is implemented. A crash must never lose the UUID.
     @discardableResult
-    func finishVerifiedReadback(
+    func verifiedReadback(
         requestID: UUID,
         cloud: SavingLedgerCloudSnapshotEnvelope,
         ownerID: UUID
@@ -2572,10 +2966,6 @@ final class MoneyOutIntentJournal {
             goalID: cloud.goalID, ownerID: ownerID,
             contributions: cloud.contributions, adjustments: cloud.adjustments
         )
-        try persist(
-            entries.filter { $0.request.requestID != requestID },
-            ownerID: ownerID
-        )
         return snapshot
     }
 
@@ -2592,10 +2982,14 @@ final class MoneyOutIntentJournal {
             at: directory, withIntermediateDirectories: true
         )
         let payload = try JSONEncoder().encode(entries)
+        #if os(iOS)
         try payload.write(
             to: fileURL(for: ownerID),
             options: [.atomic, .completeFileProtectionUnlessOpen]
         )
+        #else
+        try payload.write(to: fileURL(for: ownerID), options: [.atomic])
+        #endif
     }
 }
 
@@ -2652,7 +3046,7 @@ enum SavingCloudRecoveryError: Error, Equatable {
 enum SavingCloudLedgerReconciler {
     /// PostgreSQL timestamptz may include fractional seconds; accepting only
     /// a strict ISO8601 timestamp prevents locale-dependent recovery.
-    private static func decodeTimestamp(_ source: String) throws -> Date {
+    static func decodeTimestamp(_ source: String) throws -> Date {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let timestamp = formatter.date(from: source) { return timestamp }
@@ -2699,6 +3093,274 @@ enum SavingCloudLedgerReconciler {
             goalID: goalID, ownerID: ownerID, savings: savings,
             adjustments: events
         )
+    }
+}
+
+// MARK: - Review-only money-out recovery and cloud reconciliation
+@MainActor
+enum MoneyOutSubmission {
+    static func reconcile(
+        request: SavingMoneyOutRPCRequest, ownerID: UUID,
+        journal: MoneyOutIntentJournal, currentOwner: () -> UUID?,
+        submit: (SavingMoneyOutRPCRequest) async throws -> SavingMoneyOutRPCReceipt,
+        read: (UUID) async throws -> SavingLedgerCloudSnapshotEnvelope
+    ) async throws -> SavingLedgerSnapshot {
+        func checkOwner() throws {
+            try Task.checkCancellation()
+            guard currentOwner() == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        }
+        try checkOwner()
+        let entry = try journal.stage(request, ownerID: ownerID)
+        if entry.state == .staged {
+            let receipt = try await submit(entry.request)
+            try checkOwner()
+            try journal.acknowledge(requestID: request.requestID, receipt: receipt, ownerID: ownerID)
+        }
+        try checkOwner()
+        let snapshot = try await read(request.goalID)
+        try checkOwner()
+        // Do not delete the intent or change balances after a remote receipt.
+        return try journal.verifiedReadback(requestID: request.requestID, cloud: snapshot, ownerID: ownerID)
+    }
+}
+
+/// An explicit diff, not a write or an optimistic union of financial balances.
+/// Whole-IDR only until the adjustment ledger supports per-goal currencies.
+/// Keep pending local entries distinct from the verified remote balance.
+struct SavingCloudRestorePreview: Equatable {
+    let verifiedRemote: SavingLedgerSnapshot
+    let remoteOnly: [UUID]
+    let localOnly: [UUID]
+    let matched: [UUID]
+}
+
+enum SavingCloudRestoreDiffError: Error, Equatable {
+    case unsupportedCurrency
+    case invalidLocalEntry
+    case conflictingEvent
+    case userReviewRequired
+    case adjustmentsRequireReconciliation
+    case localBalanceConflict
+}
+
+enum SavingCloudRestoreDiff {
+    static func prepare(goalID: UUID, ownerID: UUID, currency: String,
+                        local: [SavingTransaction], cloud: SavingLedgerCloudSnapshotEnvelope)
+        throws -> SavingCloudRestorePreview {
+        guard currency == "IDR" else { throw SavingCloudRestoreDiffError.unsupportedCurrency }
+        guard cloud.goalID == goalID, cloud.userID == ownerID else {
+            throw SavingCloudRecoveryError.invalidServerEntry
+        }
+        let verified = try SavingCloudLedgerReconciler.reconstruct(goalID: goalID,
+            ownerID: ownerID, contributions: cloud.contributions, adjustments: cloud.adjustments)
+        guard local.count <= 10_000 else { throw SavingCloudRecoveryError.tooManyEntries }
+        let remote = Dictionary(uniqueKeysWithValues: cloud.contributions.map { ($0.id, $0) })
+        let adjustmentIDs = Set(cloud.adjustments.map(\.id))
+        var localIDs = Set<UUID>(), matched = [UUID](), pending = [UUID]()
+        for entry in local {
+            guard entry.goalId == goalID, entry.userID == ownerID,
+                  (entry.currencyCode ?? "IDR") == "IDR",
+                  entry.date.timeIntervalSince1970.isFinite,
+                  let amount = Int(exactly: entry.amount), amount > 0,
+                  amount <= SavingsAmountSafety.maxExactWholeIDR, entry.xpEarned >= 0,
+                  entry.amountMinorUnits == nil || entry.amountMinorUnits == Int64(amount),
+                  localIDs.insert(entry.id).inserted else {
+                throw SavingCloudRestoreDiffError.invalidLocalEntry
+            }
+            if adjustmentIDs.contains(entry.id) { throw SavingCloudRestoreDiffError.conflictingEvent }
+            if let same = remote[entry.id] {
+                let date = try SavingCloudLedgerReconciler.decodeTimestamp(same.date)
+                // Existing upload payload serializes whole seconds. Compare
+                // the same canonical wire precision, not local subsecond bits.
+                let iso = ISO8601DateFormatter()
+                guard Int(exactly: same.amount) == amount, same.xpEarned == entry.xpEarned,
+                      iso.string(from: date) == iso.string(from: entry.date)
+                else { throw SavingCloudRestoreDiffError.conflictingEvent }
+                matched.append(entry.id)
+            } else { pending.append(entry.id) }
+        }
+        let order: (UUID, UUID) -> Bool = { $0.uuidString < $1.uuidString }
+        return SavingCloudRestorePreview(verifiedRemote: verified,
+            remoteOnly: remote.keys.filter { !localIDs.contains($0) }.sorted(by: order),
+            localOnly: pending.sorted(by: order), matched: matched.sorted(by: order))
+    }
+}
+
+/// A correction is a new immutable server event, not a modification of the
+/// original contribution or XP. Only whole IDR is supported by this candidate.
+struct SavingMoneyOutCorrectionRequest: Codable, Equatable, Sendable {
+    let requestID: UUID
+    let goalID: UUID
+    let originalID: UUID
+    let correctedAmount: Int
+    let note: String?
+    init(requestID: UUID, goalID: UUID, originalID: UUID, correctedAmount: Int, note: String?) throws {
+        guard requestID != originalID, correctedAmount > 0,
+              correctedAmount <= SavingsAmountSafety.maxExactWholeIDR
+        else { throw SavingMoneyOutRequestError.invalidAmount }
+        let clean = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (clean?.count ?? 0) <= 240 else { throw SavingMoneyOutRequestError.invalidNote }
+        self.requestID = requestID; self.goalID = goalID; self.originalID = originalID
+        self.correctedAmount = correctedAmount; self.note = clean?.isEmpty == true ? nil : clean
+    }
+    struct RPC: Encodable, Sendable {
+        let p_id: UUID
+        let p_original_id: UUID
+        let p_corrected_amount: Int
+        let p_note: String?
+        enum CodingKeys: String, CodingKey { case p_id, p_original_id, p_corrected_amount, p_note }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(p_id, forKey: .p_id)
+            try c.encode(p_original_id, forKey: .p_original_id)
+            try c.encode(p_corrected_amount, forKey: .p_corrected_amount)
+            try c.encode(p_note, forKey: .p_note)
+        }
+    }
+    var rpc: RPC { .init(p_id: requestID, p_original_id: originalID, p_corrected_amount: correctedAmount, p_note: note) }
+    func verify(_ row: SavingLedgerCloudAdjustment, ownerID: UUID) throws {
+        guard row.id == requestID, row.goalID == goalID, row.userID == ownerID,
+              row.kind == "correction", row.correctsEventID == originalID,
+              row.correctedAmount.flatMap({ Int(exactly: $0) }) == correctedAmount,
+              row.note == note, let delta = Int(exactly: row.amount), delta != 0,
+              delta >= -SavingsAmountSafety.maxExactWholeIDR, delta <= SavingsAmountSafety.maxExactWholeIDR
+        else { throw SavingMoneyOutRequestError.mismatchedServerReceipt }
+        _ = try SavingCloudLedgerReconciler.decodeTimestamp(row.createdAt)
+    }
+}
+
+/// Retained, owner-scoped correction request/receipt. A lost response can
+/// retry only the original payload; once acknowledged, recovery is read-only.
+struct PendingMoneyOutCorrection: Codable, Equatable, Sendable {
+    let ownerID: UUID
+    let request: SavingMoneyOutCorrectionRequest
+    var receipt: SavingLedgerCloudAdjustment? = nil
+}
+
+@MainActor
+final class MoneyOutCorrectionJournal {
+    private let directory: URL
+    init(directory: URL) { self.directory = directory }
+    private func file(_ owner: UUID) -> URL {
+        directory.appendingPathComponent(owner.uuidString.lowercased() + ".json")
+    }
+    func all(for owner: UUID) throws -> [PendingMoneyOutCorrection] {
+        let url = file(owner)
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        guard let entries = try? JSONDecoder().decode([PendingMoneyOutCorrection].self, from: Data(contentsOf: url)),
+              entries.count <= 500, Set(entries.map { $0.request.requestID }).count == entries.count
+        else { throw MoneyOutJournalError.invalidJournal }
+        for entry in entries {
+            let r = entry.request
+            guard entry.ownerID == owner,
+                  let checked = try? SavingMoneyOutCorrectionRequest(requestID: r.requestID, goalID: r.goalID,
+                      originalID: r.originalID, correctedAmount: r.correctedAmount, note: r.note),
+                  checked == r else { throw MoneyOutJournalError.invalidJournal }
+            if let receipt = entry.receipt { try r.verify(receipt, ownerID: owner) }
+        }
+        return entries
+    }
+    private func persist(_ entries: [PendingMoneyOutCorrection], owner: UUID) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(entries)
+        #if os(iOS)
+        try data.write(to: file(owner), options: [.atomic, .completeFileProtectionUnlessOpen])
+        #else
+        try data.write(to: file(owner), options: [.atomic])
+        #endif
+    }
+    func stage(_ request: SavingMoneyOutCorrectionRequest, owner: UUID) throws -> PendingMoneyOutCorrection {
+        let checked = try SavingMoneyOutCorrectionRequest(requestID: request.requestID, goalID: request.goalID,
+            originalID: request.originalID, correctedAmount: request.correctedAmount, note: request.note)
+        guard checked == request else { throw MoneyOutJournalError.invalidJournal }
+        var entries = try all(for: owner)
+        if let entry = entries.first(where: { $0.request.requestID == request.requestID }) {
+            guard entry.request == request else { throw MoneyOutJournalError.idempotencyConflict }
+            return entry
+        }
+        guard entries.count < 500 else { throw MoneyOutJournalError.tooManyPendingIntents }
+        let entry = PendingMoneyOutCorrection(ownerID: owner, request: request)
+        entries.append(entry)
+        try persist(entries, owner: owner)
+        return entry
+    }
+    func acknowledge(_ request: SavingMoneyOutCorrectionRequest, receipt: SavingLedgerCloudAdjustment, owner: UUID) throws {
+        try request.verify(receipt, ownerID: owner)
+        var entries = try all(for: owner)
+        guard let i = entries.firstIndex(where: { $0.request == request }) else { throw MoneyOutJournalError.unknownIntent }
+        if let prior = entries[i].receipt {
+            guard prior == receipt else { throw MoneyOutJournalError.idempotencyConflict }
+            return
+        }
+        entries[i].receipt = receipt
+        try persist(entries, owner: owner)
+    }
+}
+
+@MainActor
+enum MoneyOutCorrectionDelivery {
+    static func reconcile(request: SavingMoneyOutCorrectionRequest, owner: UUID,
+                          journal: MoneyOutCorrectionJournal, currentOwner: () -> UUID?,
+                          submit: (SavingMoneyOutCorrectionRequest) async throws -> SavingLedgerCloudAdjustment,
+                          read: (UUID) async throws -> SavingLedgerCloudSnapshotEnvelope) async throws -> SavingLedgerSnapshot {
+        func checkOwner() throws {
+            try Task.checkCancellation()
+            guard currentOwner() == owner else { throw SavingCloudRecoveryError.accountChanged }
+        }
+        try checkOwner()
+        let entry = try journal.stage(request, owner: owner)
+        let receipt: SavingLedgerCloudAdjustment
+        if let stored = entry.receipt { receipt = stored }
+        else {
+            receipt = try await submit(entry.request)
+            try checkOwner()
+            try journal.acknowledge(request, receipt: receipt, owner: owner)
+        }
+        try checkOwner()
+        let snapshot = try await read(request.goalID)
+        try checkOwner()
+        guard snapshot.goalID == request.goalID, snapshot.userID == owner,
+              snapshot.adjustments.contains(receipt)
+        else { throw MoneyOutJournalError.unverifiedCloudReceipt }
+        return try SavingCloudLedgerReconciler.reconstruct(goalID: request.goalID, ownerID: owner,
+            contributions: snapshot.contributions, adjustments: snapshot.adjustments)
+    }
+}
+
+/// Append-only remote history projection. No stale snapshot may remove or
+/// alter a previously persisted adjustment, even when its net total matches.
+enum SavingAdjustmentRestorePlan {
+    static func verifiedEvents(goalID: UUID, ownerID: UUID,
+                               previous: [SavingLedgerCloudAdjustment],
+                               cloud: SavingLedgerCloudSnapshotEnvelope) throws -> [SavingLedgerCloudAdjustment] {
+        guard cloud.goalID == goalID, cloud.userID == ownerID else {
+            throw SavingCloudRecoveryError.invalidServerEntry
+        }
+        _ = try SavingCloudLedgerReconciler.reconstruct(goalID: goalID, ownerID: ownerID,
+            contributions: cloud.contributions, adjustments: cloud.adjustments)
+        guard previous.count <= 10_000, Set(previous.map(\.id)).count == previous.count
+        else { throw SavingCloudRestoreDiffError.invalidLocalEntry }
+        let byID = Dictionary(uniqueKeysWithValues: cloud.adjustments.map { ($0.id, $0) })
+        for old in previous {
+            guard old.goalID == goalID, old.userID == ownerID, byID[old.id] == old
+            else { throw SavingCloudRestoreDiffError.conflictingEvent }
+        }
+        return cloud.adjustments
+    }
+
+    static func events(_ rows: [SavingLedgerCloudAdjustment], goalID: UUID,
+                       ownerID: UUID) throws -> [SavingAdjustmentEvent] {
+        guard rows.count <= 10_000 else { throw SavingCloudRecoveryError.tooManyEntries }
+        return try rows.map { row in
+            guard row.goalID == goalID, row.userID == ownerID,
+                  let kind = SavingAdjustmentKind(rawValue: row.kind),
+                  let amount = Int(exactly: row.amount), amount != 0,
+                  amount >= -SavingsAmountSafety.maxExactWholeIDR, amount <= SavingsAmountSafety.maxExactWholeIDR
+            else { throw SavingCloudRecoveryError.invalidServerEntry }
+            return SavingAdjustmentEvent(id: row.id, goalID: goalID, userID: ownerID, kind: kind,
+                amount: amount, correctsEventID: row.correctsEventID,
+                date: try SavingCloudLedgerReconciler.decodeTimestamp(row.createdAt))
+        }
     }
 }
 
@@ -3149,6 +3811,232 @@ final class SupabaseService {
     // flag. Neither method exists in the production app build. A later signed
     // client + audited server migration MUST approve any activation.
     #if PIPO_ISSUE80_STAGING
+    private func stageOnlyCheckGroupOwner(_ ownerID: UUID) throws {
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else { throw PipoGroupCloudError.accountChanged }
+    }
+
+    /// Staging RPCs only. No local mock member or pending name is silently
+    /// converted to a real user. UI and persistent delivery journal pending.
+    func stageOnlyCreateGroup(_ request: PipoGroupCreateRequest, ownerID: UUID) async throws -> PipoGroupCloudSnapshot {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let result: UUID = try await stageOnlyGroupCreateRPC(request)
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard result == request.p_id else { throw PipoGroupCloudError.invalidSnapshot }
+        let snapshot = try await stageOnlyReadGroup(planID: result, ownerID: ownerID)
+        guard snapshot.creatorID == ownerID, snapshot.title == request.p_title,
+              snapshot.targetMinor == request.p_target else { throw PipoGroupCloudError.invalidSnapshot }
+        return snapshot
+    }
+
+    func stageOnlyReadGroup(planID: UUID, ownerID: UUID) async throws -> PipoGroupCloudSnapshot {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let snapshot = try await stageOnlyGroupReadRPC(planID)
+        try stageOnlyCheckGroupOwner(ownerID)
+        try snapshot.validate(planID: planID, ownerID: ownerID)
+        return snapshot
+    }
+
+    func stageOnlyPendingGroupInvites(ownerID: UUID) async throws -> [PipoGroupCloudInvite] {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let invites = try await stageOnlyGroupPendingRPC()
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard invites.count <= 10_000, Set(invites.map(\.planID)).count == invites.count,
+              invites.allSatisfy({ $0.creatorID != ownerID && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.title.count <= 120 })
+        else { throw PipoGroupCloudError.invalidSnapshot }
+        return invites
+    }
+
+    func stageOnlyInviteGroupMember(planID: UUID, recipientID: UUID, ownerID: UUID) async throws -> String {
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard recipientID != ownerID else { throw PipoGroupCloudError.invalidRequest }
+        let state = try await stageOnlyGroupInviteRPC(planID, recipientID)
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard ["pending","accepted","declined","revoked"].contains(state)
+        else { throw PipoGroupCloudError.invalidSnapshot }
+        return state
+    }
+
+    func stageOnlyRespondToGroupInvite(planID: UUID, accept: Bool, ownerID: UUID) async throws -> PipoGroupCloudSnapshot? {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let state = try await stageOnlyGroupRespondRPC(.init(p_plan: planID, p_accept: accept))
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard state == (accept ? "accepted" : "declined") else { throw PipoGroupCloudError.invalidSnapshot }
+        if accept { return try await stageOnlyReadGroup(planID: planID, ownerID: ownerID) }
+        return nil
+    }
+
+    func stageOnlyRevokeGroupInvite(planID: UUID, recipientID: UUID, ownerID: UUID) async throws {
+        try stageOnlyCheckGroupOwner(ownerID)
+        let state = try await stageOnlyGroupRevokeRPC(planID, recipientID)
+        try stageOnlyCheckGroupOwner(ownerID)
+        guard state == "revoked" else { throw PipoGroupCloudError.invalidSnapshot }
+    }
+
+    /// Persist the owner-bound UUID before RPC delivery. Acknowledged
+    /// contributions recover by readback only, without another server write.
+    func stageOnlyRecordGroupContribution(_ request: PipoGroupContributionRequest, ownerID: UUID,
+        journal: PipoGroupContributionJournal) async throws -> PipoGroupCloudSnapshot {
+        try await PipoGroupContributionDelivery.reconcile(request: request, owner: ownerID,
+            journal: journal, currentOwner: { self.client.auth.currentUser?.id },
+            submit: { try await self.stageOnlyGroupRecordRPC($0) },
+            read: { try await self.stageOnlyReadGroup(planID: $0, ownerID: ownerID) })
+    }
+
+    private nonisolated func stageOnlyGroupCreateRPC(_ request: PipoGroupCreateRequest) async throws -> UUID {
+        try await client.rpc("pipo_group_create_v1", params: request).execute().value
+    }
+    private nonisolated func stageOnlyGroupReadRPC(_ id: UUID) async throws -> PipoGroupCloudSnapshot {
+        try await client.rpc("pipo_group_read_v1", params: ["p_plan": id.uuidString]).execute().value
+    }
+    private nonisolated func stageOnlyGroupPendingRPC() async throws -> [PipoGroupCloudInvite] {
+        try await client.rpc("pipo_group_pending_v1").execute().value
+    }
+    private nonisolated func stageOnlyGroupInviteRPC(_ id: UUID, _ recipient: UUID) async throws -> String {
+        try await client.rpc("pipo_group_invite_v1", params: ["p_plan": id.uuidString, "p_recipient": recipient.uuidString]).execute().value
+    }
+    private nonisolated func stageOnlyGroupRevokeRPC(_ id: UUID, _ recipient: UUID) async throws -> String {
+        try await client.rpc("pipo_group_revoke_v1", params: ["p_plan": id.uuidString, "p_recipient": recipient.uuidString]).execute().value
+    }
+    private nonisolated func stageOnlyGroupRespondRPC(_ request: PipoGroupRespondRequest) async throws -> String {
+        try await client.rpc("pipo_group_respond_v1", params: request).execute().value
+    }
+    private nonisolated func stageOnlyGroupRecordRPC(_ request: PipoGroupContributionRequest) async throws -> UUID {
+        try await client.rpc("pipo_group_record_v1", params: request).execute().value
+    }
+
+    /// Staging only: refresh the owner-bound V2 entitlement projection.
+    /// Never fall back to local paid counters or mutate the existing profile.
+    func stageOnlyRefreshEntitlements(
+        ownerID: UUID, session: PipoEntitlementV2Session
+    ) async throws -> Bool {
+        guard client.auth.currentUser?.id == ownerID,
+              let refresh = session.beginRefresh(for: ownerID) else {
+            throw SupabaseServiceError.notAuthenticated
+        }
+        let rows = try await stageOnlyFetchEntitlements()
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else {
+            throw SavingCloudRecoveryError.accountChanged
+        }
+        return session.accept(rows, ownerID: ownerID, refresh: refresh,
+                              currentOwner: client.auth.currentUser?.id)
+    }
+
+    private nonisolated func stageOnlyFetchEntitlements() async throws -> [PipoVerifiedEntitlementSnapshot] {
+        try await client.rpc("pipo_read_entitlements_v2").execute().value
+    }
+
+    /// Staging only: a verified remote money-out still needs local reconciliation.
+    func stageOnlyReconcileMoneyOut(
+        _ request: SavingMoneyOutRPCRequest, ownerID: UUID,
+        journal: MoneyOutIntentJournal
+    ) async throws -> SavingLedgerSnapshot {
+        try await MoneyOutSubmission.reconcile(request: request, ownerID: ownerID,
+            journal: journal, currentOwner: { self.client.auth.currentUser?.id },
+            submit: { try await self.submitVerifiedMoneyOut($0, authenticatedUserID: ownerID) },
+            read: { try await self.fetchAtomicSavingLedgerSnapshot(goalID: $0) })
+    }
+
+    /// Staging only: read and compare local records; never overwrite or upload.
+    func stageOnlyPreviewCloudRestore(
+        goalID: UUID, ownerID: UUID, currency: String, local: [SavingTransaction]
+    ) async throws -> SavingCloudRestorePreview {
+        guard client.auth.currentUser?.id == ownerID else {
+            throw SupabaseServiceError.notAuthenticated
+        }
+        let cloud = try await fetchAtomicSavingLedgerSnapshot(goalID: goalID)
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else {
+            throw SavingCloudRecoveryError.accountChanged
+        }
+        return try SavingCloudRestoreDiff.prepare(goalID: goalID, ownerID: ownerID,
+            currency: currency, local: local, cloud: cloud)
+    }
+
+    /// Staging only: correction delivery retains its exact UUID and receipt.
+    func stageOnlyReconcileCorrection(_ request: SavingMoneyOutCorrectionRequest, ownerID: UUID,
+                                      journal: MoneyOutCorrectionJournal) async throws -> SavingLedgerSnapshot {
+        try await MoneyOutCorrectionDelivery.reconcile(request: request, owner: ownerID,
+            journal: journal, currentOwner: { self.client.auth.currentUser?.id },
+            submit: { try await self.stageOnlyCorrectionRPC($0) },
+            read: { try await self.fetchAtomicSavingLedgerSnapshot(goalID: $0) })
+    }
+
+    private nonisolated func stageOnlyCorrectionRPC(_ request: SavingMoneyOutCorrectionRequest) async throws -> SavingLedgerCloudAdjustment {
+        try await client.rpc("correct_money_out", params: request.rpc).execute().value
+    }
+
+    /// Staging only: approved adjustment persistence after fresh owner read.
+    func stageOnlyCommitAdjustments(goalID: UUID, ownerID: UUID, approved: Bool,
+                                    container: ModelContainer) async throws -> SavingLedgerSnapshot {
+        guard approved else { throw SavingCloudRestoreDiffError.userReviewRequired }
+        guard client.auth.currentUser?.id == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        let cloud = try await fetchAtomicSavingLedgerSnapshot(goalID: goalID)
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        return try SavingAdjustmentLocalCommit.commit(cloud: cloud, goalID: goalID, ownerID: ownerID,
+            currentOwner: { self.client.auth.currentUser?.id }, approved: approved, container: container)
+    }
+
+    /// Staging only: restore verified contribution history for an existing
+    /// personal IDR goal. Explicit review and a fresh owner snapshot are
+    /// mandatory; adjustments and full-account restoration remain blocked.
+    func stageOnlyCommitContributionRestore(
+        goalID: UUID, ownerID: UUID, approved: Bool, container: ModelContainer
+    ) async throws -> SavingCloudRestorePreview {
+        guard approved else { throw SavingCloudRestoreDiffError.userReviewRequired }
+        guard client.auth.currentUser?.id == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        let cloud = try await fetchAtomicSavingLedgerSnapshot(goalID: goalID)
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        return try SavingContributionRestoreCommit.commit(cloud: cloud, goalID: goalID,
+            ownerID: ownerID, currentOwner: { self.client.auth.currentUser?.id },
+            approved: approved, container: container)
+    }
+
+    /// Staging only. No production caller, no local plan or history mutation.
+    /// The caller must supply the reviewed owner-bound immutable V2 request.
+    func issue80StageOnlyReconcilePlanBudget(
+        _ request: SavingPlanBudgetV2Request,
+        journal: SavingPlanBudgetV2IntentJournal
+    ) async throws -> PendingSavingPlanBudgetV2Intent.State {
+        try await SavingPlanBudgetV2Submission.reconcile(
+            request: request, journal: journal,
+            currentOwner: { self.client.auth.currentUser?.id },
+            apply: { try await self.issue80ApplyBudget($0) },
+            read: { try await self.issue80ReadBudget($0) }
+        )
+    }
+
+    /// Staging: fresh authenticated read before local commit. Never
+    /// auto-apply a stale draft if the on-device plan has changed.
+    func stageOnlyCommitVerifiedBudget(_ request: SavingPlanBudgetV2Request,
+        journal: SavingPlanBudgetV2IntentJournal, container: ModelContainer) async throws {
+        let owner = request.expectedOwnerID
+        guard client.auth.currentUser?.id == owner else { throw SavingPlanBudgetV2JournalError.accountChanged }
+        let snapshot = try await issue80ReadBudget(request.goalID)
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == owner else { throw SavingPlanBudgetV2JournalError.accountChanged }
+        try SavingPlanBudgetV2LocalCommit.commitVerified(request: request, cloud: snapshot,
+            ownerID: owner, currentOwner: { self.client.auth.currentUser?.id },
+            container: container, journal: journal)
+    }
+
+    private nonisolated func issue80ApplyBudget(
+        _ request: SavingPlanBudgetV2Request
+    ) async throws -> SavingPlanBudgetV2WireResponse {
+        try await client.rpc("pipo_apply_plan_budget_v2", params: request)
+            .execute().value
+    }
+
+    private nonisolated func issue80ReadBudget(
+        _ goalID: UUID
+    ) async throws -> SavingPlanBudgetV2CloudSnapshot {
+        try await client.rpc("pipo_read_plan_budget_v2", params: ["p_goal_id": goalID.uuidString])
+            .execute().value
+    }
+
     /// First attempt is persisted BEFORE the authenticated INSERT. If the
     /// request was previously attempted, this method refuses a second INSERT.
     /// Ambiguous insert errors always reconcile by authoritative SELECT.
@@ -3218,6 +4106,54 @@ final class SupabaseService {
         try await client.from("saving_goals")
             .insert(request)
             .execute()
+    }
+
+    /// Staging-only bounded metadata inventory. This never restores, uploads,
+    /// deletes, grants XP or treats missing cloud rows as deleted goals.
+    func stageOnlyAccountRecoveryInventory(ownerID: UUID, local: [SavingAccountRecoveryInventory.LocalIdentity]) async throws -> SavingAccountRecoveryInventory {
+        guard client.auth.currentUser?.id == ownerID else { throw SavingAccountRecoveryInventoryError.accountChanged }
+        let remote = try await stageOnlyFetchGoalInventory(ownerID: ownerID)
+        try Task.checkCancellation()
+        return try SavingAccountRecoveryInventory.prepare(owner: ownerID,
+            authenticatedOwner: client.auth.currentUser?.id, remote: remote, local: local)
+    }
+
+    /// Read-only exact-currency recovery preview; never enables saving or
+    /// adjusts profile XP. Rejects any adjustment until its own currency-safe
+    /// replay contract is approved.
+    func stageOnlyExactContributionRecovery(goalID: UUID, ownerID: UUID, currency: String,
+        local: [SavingExactRecoveryPreview.Entry]) async throws -> SavingExactRecoveryPreview {
+        guard client.auth.currentUser?.id == ownerID else { throw SavingExactRecoveryError.accountChanged }
+        let snapshot = try await stageOnlyFetchExactContributions(goalID: goalID)
+        try Task.checkCancellation()
+        return try SavingExactRecoveryPreview.prepare(goalID: goalID, owner: ownerID,
+            authenticatedOwner: client.auth.currentUser?.id, currency: currency,
+            remote: snapshot, local: local)
+    }
+
+    /// Staging-only explicit local reconciliation. Still no production route.
+    func stageOnlyCommitExactContributions(goalID: UUID, ownerID: UUID, approved: Bool,
+                                           container: ModelContainer) async throws -> SavingExactRecoveryPreview {
+        guard approved else { throw SavingCloudRestoreDiffError.userReviewRequired }
+        guard client.auth.currentUser?.id == ownerID else { throw SavingExactRecoveryError.accountChanged }
+        let snapshot = try await stageOnlyFetchExactContributions(goalID: goalID)
+        try Task.checkCancellation()
+        return try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: ownerID, currentOwner: { self.client.auth.currentUser?.id },
+            approved: approved, container: container)
+    }
+
+    private nonisolated func stageOnlyFetchExactContributions(goalID: UUID) async throws -> SavingExactContributionSnapshot {
+        try await client.rpc("get_saving_ledger_snapshot", params: ["p_goal_id": goalID.uuidString]).execute().value
+    }
+
+    private nonisolated func stageOnlyFetchGoalInventory(ownerID: UUID) async throws -> [SavingGoalAuthoritativeCloudRow] {
+        try await client.from("saving_goals")
+            .select("id,user_id,title,category,custom_category,target_amount,currency_code,start_date,target_date,rhythm,preferred_saving_day,planned_contribution_override,plan_revision")
+            .eq("user_id", value: ownerID.uuidString)
+            .order("id", ascending: true)
+            .limit(501)
+            .execute().value
     }
 
     private nonisolated func issue80FetchOwnedCreateGoal(

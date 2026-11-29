@@ -190,6 +190,38 @@ rejects(.idempotencyConflict) {
         makeRequest(secondID, secondGoal, day: 4), ownerID: owner)
 }
 
+// A verified remote receipt cannot finalize a missing local baseline.
+rejects(.localNotReady) {
+    try afterRestart.recordLocalCommit(
+        try SavingPlanBudgetV2LocalProjection.desired(request),
+        requestID: requestID, ownerID: owner)
+}
+let thirdGoal = UUID(), thirdID = UUID()
+let third = try makeRequest(thirdID, thirdGoal)
+let baseline = try SavingPlanBudgetV2LocalProjection.desired(third)
+try afterRestart.recordLocalBaseline(baseline, request: third, ownerID: owner)
+require(try afterRestart.all(for: owner).first(where: { $0.requestID == thirdID })?.localBaseline == baseline,
+        "Reviewed baseline must survive disk persistence")
+rejects(.localNotReady) {
+    try afterRestart.recordLocalCommit(baseline, requestID: thirdID, ownerID: owner)
+}
+try afterRestart.recordVerifiedResponse(
+    try receipt(["request_id":thirdID.uuidString,"goal_id":thirdGoal.uuidString]),
+    requestID: thirdID, ownerID: owner, authenticatedOwnerID: owner)
+try afterRestart.recordAuthenticatedCurrentReadback(
+    try snapshot(["goal_id":thirdGoal.uuidString]), requestID: thirdID,
+    ownerID: owner, authenticatedOwnerID: owner)
+rejects(.localNotReady) {
+    try afterRestart.recordLocalCommit(
+        try SavingPlanBudgetV2LocalProjection.desired(request),
+        requestID: thirdID, ownerID: owner)
+}
+try afterRestart.recordLocalCommit(baseline, requestID: thirdID, ownerID: owner)
+require(try afterRestart.all(for: owner).first(where: { $0.requestID == thirdID })?.state == .reconciled,
+        "Terminal local proof must be retained")
+require(try afterRestart.pending(for: owner).allSatisfy { $0.requestID != thirdID },
+        "Reconciled intent must not block a new plan edit")
+_ = try afterRestart.stage(makeRequest(UUID(), thirdGoal), ownerID: owner)
 // Simulate tampered on-disk JSON: fail closed for ALL pending entries.
 let path = directory.appendingPathComponent(owner.uuidString.lowercased() + ".json")
 try Data("not JSON".utf8).write(to: path, options: [.atomic])
@@ -204,7 +236,11 @@ class BudgetCASV2JournalChecks(unittest.TestCase):
         self.assertIn("PipoPendingBudgetCASV2", content)
         self.assertIn(".completeFileProtectionUnlessOpen", content)
         self.assertIn("SavingPlanBudgetV2SnapshotVerifier", content)
-        self.assertNotIn('client.rpc("pipo_apply_plan_budget_v2"', content)
+        staging = content.split("#if PIPO_ISSUE80_STAGING", 1)[1].split("#endif", 1)[0]
+        self.assertIn('client.rpc("pipo_apply_plan_budget_v2"', staging)
+        self.assertEqual(content.count('client.rpc("pipo_apply_plan_budget_v2"'), 1)
+        self.assertIn("SavingPlanBudgetV2Submission.reconcile", staging)
+        self.assertNotIn("PIPO_ISSUE80_STAGING", (APP_SOURCE.parents[3] / "Pipo.xcodeproj/project.pbxproj").read_text())
 
     def test_compiles_and_runs_real_swift_persistence_and_recovery(self):
         swiftc = shutil.which("swiftc")
@@ -234,6 +270,99 @@ class BudgetCASV2JournalChecks(unittest.TestCase):
                                  text=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("PASS: Budget V2 journal durable", run.stdout)
+
+
+    def test_async_submission_retries_only_when_receipt_missing(self):
+        swiftc = shutil.which("swiftc")
+        self.assertIsNotNone(swiftc, "Swift compiler required for offline gate")
+        source = APP_SOURCE.read_text()
+        only = source.split(BEGIN, 1)[1].split(END, 1)[0]
+        harness = r'''
+import Foundation
+
+enum Simulated: Error { case timeout }
+@main struct Runner {
+    @MainActor static func main() async throws {
+        let owner = UUID(), other = UUID(), goal = UUID(), rid = UUID()
+        let request = try SavingPlanBudgetV2Request(
+            requestID: rid, goalID: goal, expectedRevision: 0, ownerID: owner,
+            currencyCode: "IDR", targetMinorUnits: 100,
+            targetDate: Date(timeIntervalSince1970: 1800000000),
+            rhythm: "daily", preferredSavingDay: nil,
+            plannedContributionMinorUnits: nil, items: [],
+            cloudBudgetNeedsReview: false, userReviewedBudget: false)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let journal = SavingPlanBudgetV2IntentJournal(directory: folder)
+        let base: [String:Any] = [
+            "status":"applied", "request_id":rid.uuidString, "goal_id":goal.uuidString,
+            "accepted_revision":1, "currency_code":"IDR", "budget_snapshot_state":"synced",
+            "target_amount":100, "target_date":request.targetDate, "rhythm":"daily", "items":[]
+        ]
+        let receipt = try JSONDecoder().decode(SavingPlanBudgetV2WireResponse.self,
+            from: JSONSerialization.data(withJSONObject:base))
+        var snapshot = base
+        snapshot["status"] = "snapshot"
+        snapshot["plan_revision"] = 1
+        let readback = try JSONDecoder().decode(SavingPlanBudgetV2CloudSnapshot.self,
+            from: JSONSerialization.data(withJSONObject:snapshot))
+        var current: UUID? = owner
+        var writes = 0, reads = 0
+        func submit(_ writeFails: Bool = false, _ readFails: Bool = false,
+                    _ changeAccount: Bool = false) async throws -> PendingSavingPlanBudgetV2Intent.State {
+            try await SavingPlanBudgetV2Submission.reconcile(request:request,journal:journal,
+                currentOwner:{current}, apply:{payload in
+                    precondition(payload == request)
+                    precondition(try! journal.all(for: owner).first?.state == .staged)
+                    writes += 1
+                    if writeFails { throw Simulated.timeout }
+                    if changeAccount { current = other }
+                    return receipt
+                },read:{id in
+                    precondition(id == goal)
+                    reads += 1
+                    if readFails { throw Simulated.timeout }
+                    return readback
+                })
+        }
+        do { _ = try await submit(true); fatalError("Timeout accepted") }
+        catch Simulated.timeout {}
+        precondition(writes == 1 && reads == 0)
+        precondition(try! journal.all(for:owner).first?.state == .staged)
+        do { _ = try await submit(false,false,true); fatalError("Account switch accepted") }
+        catch SavingPlanBudgetV2JournalError.accountChanged {}
+        precondition(writes == 2 && reads == 0)
+        precondition(try! journal.all(for:owner).first?.state == .staged)
+        current = owner
+        do { _ = try await submit(false,true); fatalError("Read timeout accepted") }
+        catch Simulated.timeout {}
+        precondition(writes == 3 && reads == 1)
+        precondition(try! journal.all(for:owner).first?.state == .acknowledged)
+        let done = try await submit()
+        precondition(done == .verified && writes == 3 && reads == 2)
+        let repeated = try await submit()
+        precondition(repeated == .verified && writes == 3 && reads == 3)
+        current = other
+        do { _ = try await submit(); fatalError("Foreign owner accepted") }
+        catch SavingPlanBudgetV2JournalError.accountChanged {}
+        precondition(writes == 3 && reads == 3)
+        print("PASS: durable async CAS receipt and read-only recovery")
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "Contract.swift").write_text(FIXTURE + "\n" + only)
+            (root / "Runner.swift").write_text(harness)
+            binary = root / "submission"
+            compiled = subprocess.run(
+                [swiftc, "-swift-version", "5", "-parse-as-library", "-o", str(binary),
+                 str(root / "Contract.swift"), str(root / "Runner.swift")],
+                capture_output=True, text=True, timeout=90)
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS: durable async CAS", result.stdout)
 
 
 if __name__ == "__main__":

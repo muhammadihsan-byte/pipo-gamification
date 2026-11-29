@@ -75,6 +75,95 @@ func mustReject(_ expectation: SavingGoalCreateContractError,
     }
 }
 let canonical = try serverRow()
+let exactEvent = UUID(), unsyncedID = UUID()
+func exactSnapshot(_ changes: [String:Any] = [:], amount: Decimal = Decimal(string:"0.01")!) throws -> SavingExactContributionSnapshot {
+    let base: [String:Any] = ["goal_id":goalID.uuidString,"user_id":ownerID.uuidString,"currency_code":"USD",
+        "contributions":[["id":exactEvent.uuidString,"goal_id":goalID.uuidString,"user_id":ownerID.uuidString,
+                          "amount":NSDecimalNumber(decimal:amount),"xp_earned":7,"date":"2027-01-01T00:00:00Z"]],
+        "adjustments":[]]
+    return try JSONDecoder().decode(SavingExactContributionSnapshot.self,
+        from: JSONSerialization.data(withJSONObject:base.merging(changes){_,new in new}))
+}
+let localPending = SavingExactRecoveryPreview.Entry(id:unsyncedID,goalID:goalID,ownerID:ownerID,
+    currencyCode:"USD",minor:2,xp:3,date:epoch)
+let exact = try SavingExactRecoveryPreview.prepare(goalID:goalID,owner:ownerID,authenticatedOwner:ownerID,
+    currency:"USD",remote:exactSnapshot(),local:[localPending])
+require(exact.verifiedRemoteMinor == 1 && exact.unionMinor == 3 && exact.historicalXP == 10,
+        "Exact cents, pending local contribution and original XP")
+require(exact.remoteOnly.count == 1 && exact.localOnly == [localPending],"Preserve offline history")
+let repeatRead = try SavingExactRecoveryPreview.prepare(goalID:goalID,owner:ownerID,authenticatedOwner:ownerID,
+    currency:"USD",remote:exactSnapshot(),local:[localPending,exact.remoteOnly[0]])
+require(repeatRead.remoteOnly.isEmpty && repeatRead.matchedIDs == [exactEvent] && repeatRead.unionMinor == 3,
+        "Exact replay never doubles cents")
+func exactRejects(_ expected: SavingExactRecoveryError, _ action: () throws -> Void) {
+    do { try action(); fatalError("Expected exact recovery rejection") }
+    catch let got as SavingExactRecoveryError { require(got == expected, "Wrong exact recovery error") }
+    catch { fatalError("Unexpected exact recovery error \(error)") }
+}
+exactRejects(.invalidAmount) {
+    _ = try SavingExactRecoveryPreview.prepare(goalID:goalID,owner:ownerID,authenticatedOwner:ownerID,
+        currency:"USD",remote:exactSnapshot(amount:Decimal(string:"0.001")!),local:[])
+}
+exactRejects(.invalidSnapshot) {
+    _ = try SavingExactRecoveryPreview.prepare(goalID:goalID,owner:ownerID,authenticatedOwner:ownerID,
+        currency:"JPY",remote:exactSnapshot(),local:[])
+}
+exactRejects(.adjustmentReviewRequired) {
+    _ = try SavingExactRecoveryPreview.prepare(goalID:goalID,owner:ownerID,authenticatedOwner:ownerID,
+        currency:"USD",remote:exactSnapshot(["adjustments":[["id":UUID().uuidString]]]),local:[])
+}
+exactRejects(.accountChanged) {
+    _ = try SavingExactRecoveryPreview.prepare(goalID:goalID,owner:ownerID,authenticatedOwner:foreignOwner,
+        currency:"USD",remote:exactSnapshot(),local:[])
+}
+exactRejects(.duplicateEvent) {
+    _ = try SavingExactRecoveryPreview.prepare(goalID:goalID,owner:ownerID,authenticatedOwner:ownerID,
+        currency:"USD",remote:exactSnapshot(),local:[localPending,localPending])
+}
+exactRejects(.conflictingLocalEvent) {
+    let altered = SavingExactRecoveryPreview.Entry(id:exactEvent,goalID:goalID,ownerID:ownerID,
+        currencyCode:"USD",minor:2,xp:7,date:exact.remoteOnly[0].date)
+    _ = try SavingExactRecoveryPreview.prepare(goalID:goalID,owner:ownerID,authenticatedOwner:ownerID,
+        currency:"USD",remote:exactSnapshot(),local:[altered])
+}
+let localOnly = UUID()
+let recovery = try SavingAccountRecoveryInventory.prepare(owner: ownerID,
+    authenticatedOwner: ownerID, remote: [canonical],
+    local: [.init(goalID: localOnly, ownerID: ownerID, isGroup: false)])
+require(recovery.cloudOnly.count == 1 && recovery.cloudOnly[0].targetMinor == 30,
+        "Missing remote metadata uses exact USD cents")
+require(recovery.localOnlyIDs == [localOnly] && recovery.sharedIDs.isEmpty,
+        "Local-only goal must not be deleted")
+let shared = try SavingAccountRecoveryInventory.prepare(owner: ownerID,
+    authenticatedOwner: ownerID, remote: [try serverRow(["plan_revision": 3])],
+    local: [.init(goalID: goalID, ownerID: ownerID, isGroup: false)])
+require(shared.sharedIDs == [goalID] && shared.cloudOnly.isEmpty,
+        "Existing goal must not be replaced")
+func inventoryRejects(_ error: SavingAccountRecoveryInventoryError, _ action: () throws -> Void) {
+    do { try action(); fatalError("Expected inventory rejection") }
+    catch let got as SavingAccountRecoveryInventoryError { require(got == error, "Wrong inventory error") }
+    catch { fatalError("Unexpected inventory error \(error)") }
+}
+inventoryRejects(.conflictingLocalOwner) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: ownerID,
+        remote: [canonical], local: [.init(goalID: goalID, ownerID: nil, isGroup: false)])
+}
+inventoryRejects(.invalidMetadata) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: ownerID,
+        remote: [try serverRow(["user_id":foreignOwner.uuidString])], local: [])
+}
+inventoryRejects(.duplicateGoal) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: ownerID,
+        remote: [canonical,canonical], local: [])
+}
+inventoryRejects(.accountChanged) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: foreignOwner,
+        remote: [canonical], local: [])
+}
+inventoryRejects(.tooManyGoals) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: ownerID,
+        remote: Array(repeating:canonical,count:501), local: [])
+}
 try SavingGoalCreateReadbackVerifier.verify(
     canonical, for: request, authenticatedOwnerID: ownerID
 )

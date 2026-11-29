@@ -4,11 +4,24 @@ import XCTest
 
 final class SubscriptionManagerTests: XCTestCase {
     @MainActor
-    func testFreeTierAllowsOnePersonalAndOneGroupGoal() {
+    func testGroupCreatorSlotReusedOnlyWhenArchivedOrComplete() {
+        let manager = SubscriptionManager()
+        func count(_ states: [String]) -> Int {
+            states.filter { PipoGroupCreatorCapacity.consumes(status: $0) }.count
+        }
+        XCTAssertFalse(manager.canCreateGoal(isGroup: true, activeCount: count(["paused"])))
+        XCTAssertTrue(manager.canCreateGoal(isGroup: true, activeCount: count(["archived","completed"])))
+        XCTAssertFalse(manager.canCreateGoal(isGroup: true, activeCount: count(["active","archived"])))
+        XCTAssertFalse(manager.canCreateGoal(isGroup: true, activeCount: count(["unknown"])))
+    }
+
+    @MainActor
+    func testFreeTierAllowsTwoPersonalAndOneGroupGoal() {
         let manager = SubscriptionManager()
 
         XCTAssertTrue(manager.canCreateGoal(isGroup: false, activeCount: 0))
-        XCTAssertFalse(manager.canCreateGoal(isGroup: false, activeCount: 1))
+        XCTAssertTrue(manager.canCreateGoal(isGroup: false, activeCount: 1))
+        XCTAssertFalse(manager.canCreateGoal(isGroup: false, activeCount: 2))
         XCTAssertTrue(manager.canCreateGoal(isGroup: true, activeCount: 0))
         XCTAssertFalse(manager.canCreateGoal(isGroup: true, activeCount: 1))
     }
@@ -32,7 +45,7 @@ final class SubscriptionManagerTests: XCTestCase {
         XCTAssertEqual(plan.title, "Long-term goal")
         XCTAssertEqual(plan.breakdown.count, 1)
         XCTAssertEqual(plan.targetDate, target)
-        XCTAssertFalse(manager.canCreateGoal(isGroup: false, activeCount: 1))
+        XCTAssertFalse(manager.canCreateGoal(isGroup: false, activeCount: 2))
     }
 
     @MainActor
@@ -43,8 +56,19 @@ final class SubscriptionManagerTests: XCTestCase {
 
         XCTAssertEqual(manager.purchasedPersonalSlots, 1)
         XCTAssertEqual(manager.purchasedGroupSlots, 1)
-        XCTAssertTrue(manager.canCreateGoal(isGroup: false, activeCount: 1))
+        XCTAssertTrue(manager.canCreateGoal(isGroup: false, activeCount: 2))
+        XCTAssertFalse(manager.canCreateGoal(isGroup: false, activeCount: 3))
         XCTAssertTrue(manager.canCreateGoal(isGroup: true, activeCount: 1))
+    }
+
+    @MainActor
+    func testCapacityRejectsNegativeCountsAndAvoidsOverflow() {
+        let manager = SubscriptionManager(purchasedPersonalSlots: Int.max, purchasedGroupSlots: Int.max)
+        XCTAssertFalse(manager.canCreateGoal(isGroup: false, activeCount: -1))
+        XCTAssertTrue(manager.canCreateGoal(isGroup: false, activeCount: Int.max))
+        manager.updateEntitlements(purchasedPersonalSlots: 0, purchasedGroupSlots: 0)
+        XCTAssertFalse(manager.canCreateGoal(isGroup: false, activeCount: 2))
+        XCTAssertFalse(manager.canCreateGoal(isGroup: true, activeCount: 1))
     }
 
     @MainActor

@@ -25,11 +25,19 @@ struct DashboardView: View {
     private let onCreateGoal: () -> Void
     private let onDeleteAccount: () -> Void
     private let onSignOut: () -> Void
+    private let reminderPreference: PipoReminderPreference
+    private let reminderMessage: String
+    private let reminderPermissionPending: Bool
+    private let remindersAvailable: Bool
+    private let onReminderToggle: (Bool) -> Void
+    private let onReminderTime: (Date) -> Void
     private let onSavingCompleted: (SavingTransaction, PersonalGoal, Int, Int, [PipoBadge], Bool) -> Void
 
     @Environment(\.modelContext) private var modelContext
     @Environment(AuthStateManager.self) private var authStateManager
     @Environment(NavigationManager.self) private var navigationManager
+    @Environment(SubscriptionManager.self) private var subscriptionManager
+    @Environment(\.scenePhase) private var scenePhase
     @Query(sort: \PersonalGoal.createdAt, order: .reverse)
     private var goals: [PersonalGoal]
     @Query(sort: \SavingTransaction.date, order: .reverse)
@@ -62,6 +70,12 @@ struct DashboardView: View {
         onCreateGoal: @escaping () -> Void,
         onDeleteAccount: @escaping () -> Void = {},
         onSignOut: @escaping () -> Void = {},
+        reminderPreference: PipoReminderPreference = .disabled,
+        reminderMessage: String = "",
+        reminderPermissionPending: Bool = false,
+        remindersAvailable: Bool = false,
+        onReminderToggle: @escaping (Bool) -> Void = { _ in },
+        onReminderTime: @escaping (Date) -> Void = { _ in },
         onSavingCompleted: @escaping (SavingTransaction, PersonalGoal, Int, Int, [PipoBadge], Bool) -> Void = {
             _, _, _, _, _, _ in
         }
@@ -69,6 +83,12 @@ struct DashboardView: View {
         self.onCreateGoal = onCreateGoal
         self.onDeleteAccount = onDeleteAccount
         self.onSignOut = onSignOut
+        self.reminderPreference = reminderPreference
+        self.reminderMessage = reminderMessage
+        self.reminderPermissionPending = reminderPermissionPending
+        self.remindersAvailable = remindersAvailable
+        self.onReminderToggle = onReminderToggle
+        self.onReminderTime = onReminderTime
         self.onSavingCompleted = onSavingCompleted
     }
 
@@ -156,6 +176,7 @@ struct DashboardView: View {
                 .padding(.bottom, 24)
             }
             .scrollBounceBehavior(.basedOnSize)
+            .pipoPageTransition(value: selectedPage.rawValue)
             // Account and privacy controls must remain reachable even for
             // newly onboarded users who have not created a saving goal.
             bottomNavigation
@@ -169,6 +190,13 @@ struct DashboardView: View {
             if navigationManager.consumeAchievementsRequest() {
                 showingAchievements = true
             }
+        }
+        .onChange(of: makeWidgetSnapshot()) { _, snapshot in
+            guard let snapshot, snapshot.ownerUserID == authStateManager.userID else { return }
+            publishWidgetSnapshot(snapshot)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { updateWidgetSnapshot() }
         }
         .onChange(of: navigationManager.isMilestonePresented) { _, isPresented in
             if !isPresented && navigationManager.consumeAchievementsRequest() {
@@ -280,7 +308,11 @@ struct DashboardView: View {
                     companion: .idle,
                     isPresented: !isShowingSaveConfirmation
                         && !navigationManager.isMilestonePresented
-                        && saveErrorMessage == nil,
+                        && saveErrorMessage == nil
+                        && selectedGroupGoal == nil
+                        && !showingAchievements
+                        && selectedJourneyRecord == nil
+                        && !showingPrivacyOverview,
                     onTap: {
                         mascotReply = mascotReply == nil ? "Small steps count, too." : nil
                     }
@@ -301,8 +333,10 @@ struct DashboardView: View {
                 .background(PipoTheme.palePink, in: RoundedRectangle(cornerRadius: 12))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("pipo.dashboard.mascotReply")
+                .transition(.opacity)
             }
         }
+        .pipoAnimate(mascotReply != nil)
     }
 
     private func pageHeading(_ title: String, subtitle: String) -> some View {
@@ -592,7 +626,7 @@ struct DashboardView: View {
                         : "Recorded saving periods"
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PipoQuietButtonStyle())
             .accessibilityIdentifier("pipo.dashboard.rhythm")
 
             Button {
@@ -604,7 +638,7 @@ struct DashboardView: View {
                     hint: "See your collection"
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PipoQuietButtonStyle())
             .accessibilityIdentifier("pipo.dashboard.achievements")
         }
         .frame(maxWidth: .infinity)
@@ -679,7 +713,7 @@ struct DashboardView: View {
             } label: {
                 focusGoalNavigationLabel(for: goal)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PipoQuietButtonStyle())
             .accessibilityIdentifier("pipo.dashboard.focusGoal")
             .accessibilityLabel(focusGoalAccessibilitySummary(for: goal))
             .accessibilityHint("Opens goal details")
@@ -687,7 +721,7 @@ struct DashboardView: View {
             NavigationLink(value: Route.personalGoal(goal.id)) {
                 focusGoalNavigationLabel(for: goal)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PipoQuietButtonStyle())
             .accessibilityIdentifier("pipo.dashboard.focusGoal")
             .accessibilityLabel(focusGoalAccessibilitySummary(for: goal))
             .accessibilityHint("Opens goal details")
@@ -725,7 +759,7 @@ struct DashboardView: View {
         } label: {
             compactGoalRowLabel(goal)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PipoQuietButtonStyle())
         .contextMenu {
             goalLifecycleMenu(goal)
         }
@@ -829,6 +863,16 @@ struct DashboardView: View {
     private func changeLifecycle(of goal: PersonalGoal, to state: GoalLifecycleState) {
         guard AccountScope.owns(goal, userID: authStateManager.userID) else { return }
         let previous = goal.lifecycleRaw
+        if goal.isGroupGoal, goal.lifecycleState == .archived, state == .active {
+            let count = ownedGoals.filter {
+                $0.id != goal.id && $0.isGroupGoal &&
+                    PipoGroupCreatorCapacity.consumes(status: $0.lifecycleState.rawValue)
+            }.count
+            guard subscriptionManager.canCreateGoal(isGroup: true, activeCount: count) else {
+                saveErrorMessage = "Your group goal capacity is full. Free a group slot before resuming this plan."
+                return
+            }
+        }
         guard goal.transition(to: state) else { return }
         do {
             try modelContext.save()
@@ -983,6 +1027,35 @@ struct DashboardView: View {
                 .foregroundStyle(PipoTheme.muted)
             Divider()
                 .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Saving reminders")
+                    .font(.headline)
+                    .foregroundStyle(PipoTheme.ink)
+                Toggle("Remind me to save", isOn: Binding(get: { reminderPreference.enabled },
+                    set: onReminderToggle))
+                    .frame(minHeight: 44)
+                    .disabled(reminderPermissionPending || !remindersAvailable)
+                    .accessibilityIdentifier("pipo.profile.reminderToggle")
+                if reminderPreference.enabled {
+                    DatePicker("Reminder time", selection: Binding(get: {
+                        Calendar.current.date(bySettingHour: reminderPreference.hour, minute: reminderPreference.minute,
+                                              second: 0, of: Date()) ?? Date()
+                    }, set: onReminderTime), displayedComponents: .hourAndMinute)
+                        .frame(minHeight: 44)
+                        .disabled(reminderPermissionPending || !remindersAvailable)
+                        .accessibilityIdentifier("pipo.profile.reminderTime")
+                }
+                Text("A gentle reminder for your next scheduled personal saves. Flexible plans stay pressure-free. Open Pipo to refresh upcoming reminders.")
+                    .font(.footnote)
+                    .foregroundStyle(PipoTheme.muted)
+                if !reminderMessage.isEmpty {
+                    Text(reminderMessage)
+                        .font(.footnote)
+                        .foregroundStyle(PipoTheme.muted)
+                        .accessibilityIdentifier("pipo.profile.reminderStatus")
+                }
+            }
+            Divider()
             VStack(alignment: .leading, spacing: 10) {
                 Text("Account & privacy")
                     .font(.headline)
@@ -1344,12 +1417,14 @@ struct DashboardView: View {
         HStack(spacing: 0) {
             ForEach(DashboardPage.allCases) { page in
                 Button {
+                    guard selectedPage != page else { return }
                     selectedPage = page
                     mascotReply = nil
                 } label: {
                     VStack(spacing: 5) {
                         Image(systemName: page.symbol)
                             .font(.system(size: 18, weight: .medium))
+                            .pipoTabSelection(selectedPage == page)
                         Text(page.rawValue)
                             .font(.caption2.weight(selectedPage == page ? .bold : .medium))
                     }
@@ -1357,7 +1432,7 @@ struct DashboardView: View {
                     .frame(maxWidth: .infinity, minHeight: 52)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PipoQuietButtonStyle())
                 .accessibilityAddTraits(selectedPage == page ? .isSelected : [])
                 .accessibilityIdentifier("pipo.dashboard.tab.\(page.rawValue.lowercased())")
             }
@@ -1660,8 +1735,8 @@ struct DashboardView: View {
         isShowingSaveConfirmation = true
     }
 
-    private func updateWidgetSnapshot(latestTransaction: SavingTransaction? = nil) {
-        guard let userID = authStateManager.userID else { return }
+    private func makeWidgetSnapshot(latestTransaction: SavingTransaction? = nil) -> WidgetSnapshot? {
+        guard let userID = authStateManager.userID else { return nil }
         let profile = currentProfile
         let goal = (focusGoal?.isGroupGoal == false ? focusGoal : nil)
             ?? activeGoals.first(where: { !$0.isGroupGoal })
@@ -1678,7 +1753,7 @@ struct DashboardView: View {
         } ?? []
         let lastSavingDate = widgetHistory.map(\.date).max()
 
-        let snapshot = WidgetSnapshot(
+        return WidgetSnapshot(
             streakDays: goal.map {
                 SavingConsistency.consecutivePeriods(
                     dates: widgetHistory.map(\.date),
@@ -1706,11 +1781,20 @@ struct DashboardView: View {
             recordedCount: widgetHistory.count
         )
 
+    }
+
+    private func updateWidgetSnapshot(latestTransaction: SavingTransaction? = nil) {
+        guard let snapshot = makeWidgetSnapshot(latestTransaction: latestTransaction) else { return }
+        publishWidgetSnapshot(snapshot)
+    }
+
+    private func publishWidgetSnapshot(_ snapshot: WidgetSnapshot) {
+        guard let owner = snapshot.ownerUserID, authStateManager.userID == owner else { return }
         do {
-            try WidgetSharedData.activate(userID: userID)
+            try WidgetSharedData.activate(userID: owner)
             try WidgetSharedData.save(snapshot)
         } catch {
-            saveErrorMessage = "The saving was recorded, but the widget could not update: \(error.localizedDescription)"
+            saveErrorMessage = "The widget could not update: \(error.localizedDescription)"
         }
         WidgetCenter.shared.reloadAllTimelines()
     }
@@ -1753,6 +1837,7 @@ struct DashboardView: View {
     }
     .environment(AuthStateManager())
     .environment(NavigationManager())
+    .environment(SubscriptionManager())
     .modelContainer(
         for: [PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self],
         inMemory: true
@@ -1795,35 +1880,7 @@ enum DashboardSchedule {
               )
         else { return nil }
 
-        let today = calendar.startOfDay(for: now)
-        let first = calendar.startOfDay(for: schedule.firstDate)
-        if first >= today { return first }
-
-        let next: Date?
-        switch goal.rhythm {
-        case .daily, .weekly, .biWeekly:
-            let step = goal.rhythm == .daily ? 1 : (goal.rhythm == .weekly ? 7 : 14)
-            let passedDays = calendar.dateComponents([.day], from: first, to: today).day ?? 0
-            let periodsAhead = (passedDays + step - 1) / step
-            next = calendar.date(byAdding: .day, value: periodsAhead * step, to: first)
-        case .monthly:
-            guard let firstMonth = calendar.dateInterval(of: .month, for: first)?.start,
-                  let todayMonth = calendar.dateInterval(of: .month, for: today)?.start
-            else { return nil }
-            let elapsed = max(0, calendar.dateComponents([.month], from: firstMonth, to: todayMonth).month ?? 0)
-            let preferred = goal.preferredSavingDay ?? calendar.component(.day, from: goal.startDate)
-            func candidate(inMonth offset: Int) -> Date? {
-                guard let month = calendar.date(byAdding: .month, value: offset, to: firstMonth),
-                      let days = calendar.range(of: .day, in: .month, for: month)
-                else { return nil }
-                return calendar.date(byAdding: .day, value: min(preferred, days.count) - 1, to: month)
-            }
-            let thisMonth = candidate(inMonth: elapsed)
-            next = (thisMonth ?? first) >= today ? thisMonth : candidate(inMonth: elapsed + 1)
-        case .flexible:
-            return nil
-        }
-        guard let next, next <= schedule.lastDate else { return nil }
-        return next
+        return schedule.nextDate(asOf: now, rhythm: goal.rhythm, startDate: goal.startDate,
+                                 preferredDay: goal.preferredSavingDay, calendar: calendar)
     }
 }

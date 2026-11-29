@@ -1,6 +1,6 @@
 import Foundation
 
-struct WidgetSnapshot: Sendable {
+struct WidgetSnapshot: Sendable, Equatable {
     let streakDays: Int
     let totalXP: Int
     let currentLevel: Int

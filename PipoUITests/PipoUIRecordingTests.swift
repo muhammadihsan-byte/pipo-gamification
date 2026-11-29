@@ -24,7 +24,10 @@ final class PipoUIRecordingTests: XCTestCase {
         interactWithCalendar()
         tapButton("Continue")
 
-        XCTAssertTrue(app.staticTexts["What’s your saving rhythm?"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Your saving rhythm"].waitForExistence(timeout: 15),
+                      "Approved saving rhythm screen is missing: \(app.debugDescription)")
+        tapButton("pipo.flex.v2.rhythm.monthly")
+        XCTAssertTrue(app.buttons["pipo.flex.v2.rhythm.monthly"].firstMatch.isSelected)
         tapButton("Continue")
 
         XCTAssertTrue(app.staticTexts["Review your saving plan"].waitForExistence(timeout: 20))
@@ -900,6 +903,48 @@ final class PipoUIRecordingTests: XCTestCase {
         attachOnboardingScreen("Issue 42 — Approved money-out review, no writes")
     }
 
+    /// Synthetic, in-memory fixture. No saving writes, Auth or cloud calls.
+    func testMotionGreetingTabsAndForegroundRecovery() {
+        continueAfterFailure = false
+        app.launchArguments = ["-pipo-dashboard-qa"]
+        app.launch()
+
+        let mascot = app.buttons["pipo.dashboard.mascot"]
+        XCTAssertTrue(mascot.waitForExistence(timeout: 25))
+        XCTAssertEqual(mascot.value as? String, "Ready to wave")
+        mascot.tap()
+        XCTAssertTrue(app.staticTexts["Small steps count, too."].waitForExistence(timeout: 5))
+        attachOnboardingScreen("Motion — V4 greeting and contextual reply")
+
+        for page in ["goals", "journey", "profile", "home"] {
+            tapButton("pipo.dashboard.tab.\(page)")
+            XCTAssertTrue(app.buttons["pipo.dashboard.tab.\(page)"].isSelected)
+        }
+        XCTAssertTrue(mascot.waitForExistence(timeout: 10))
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(mascot.waitForExistence(timeout: 10))
+        mascot.tap()
+        XCTAssertTrue(app.staticTexts["Small steps count, too."].waitForExistence(timeout: 5))
+        attachOnboardingScreen("Motion — V4 resumed after background")
+    }
+
+    func testMotionReducedPreservesGreetingAndNavigation() {
+        continueAfterFailure = false
+        app.launchArguments = ["-pipo-dashboard-qa", "-pipo-reduce-motion-qa"]
+        app.launch()
+        let mascot = app.buttons["pipo.dashboard.mascot"]
+        XCTAssertTrue(mascot.waitForExistence(timeout: 25))
+        XCTAssertEqual(mascot.value as? String, "Motion reduced")
+        mascot.tap()
+        XCTAssertTrue(app.staticTexts["Small steps count, too."].waitForExistence(timeout: 5))
+        attachOnboardingScreen("Motion reduced — still V4, working greeting")
+        tapButton("pipo.dashboard.tab.goals")
+        tapButton("pipo.dashboard.tab.home")
+        XCTAssertTrue(mascot.waitForExistence(timeout: 10))
+        XCTAssertEqual(mascot.value as? String, "Motion reduced")
+    }
+
     /// Owner-approved core authentication UI visual proof (#86).
     /// This DEBUG-only fixture does not submit credentials or contact Supabase.
     func testAuthV1WelcomeSignInSignUpVisualParity() {
@@ -1043,6 +1088,22 @@ final class PipoUIRecordingTests: XCTestCase {
         tapButton("pipo.deleteAccount.cancel")
         XCTAssertTrue(app.buttons["pipo.profile.deleteAccount"].waitForExistence(timeout: 15),
                       "Cancel must preserve the user's Profile")
+    }
+
+    // The full UI suite may run on a shared simulator. Synthetic account
+    // settings must render without prompting for real OS permissions.
+    func testFeatureCompleteReminderSettingsSyntheticGuard() {
+        app.launchArguments = ["-pipo-account-qa"]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Your first saving goal"].waitForExistence(timeout: 25))
+        tapButton("pipo.dashboard.tab.profile")
+        let toggle = app.switches["pipo.profile.reminderToggle"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 15))
+        bringIntoView(toggle)
+        XCTAssertFalse(toggle.isEnabled, "Synthetic QA must not request OS notification permission")
+        XCTAssertFalse(app.datePickers["pipo.profile.reminderTime"].exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        attachOnboardingScreen("Reminder settings — synthetic safe state")
     }
 
     private func launchOnboarding() {

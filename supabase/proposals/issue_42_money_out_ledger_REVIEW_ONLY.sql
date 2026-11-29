@@ -223,6 +223,7 @@ as $ledger_snapshot$
     select jsonb_build_object(
        'goal_id', g.id,
        'user_id', g.user_id,
+       'currency_code', btrim(g.currency_code),
        'contributions', coalesce((
            select jsonb_agg(to_jsonb(s) order by s.date, s.id)
            from (
@@ -236,7 +237,7 @@ as $ledger_snapshot$
        'adjustments', coalesce((
            select jsonb_agg(to_jsonb(a) order by a.created_at, a.id)
            from (
-               select id,goal_id,user_id,kind,amount,corrects_event_id,created_at
+               select id,goal_id,user_id,kind,amount,corrects_event_id,created_at,corrected_amount,note
                from public.saving_adjustments
                where goal_id = g.id and user_id = g.user_id
                order by created_at,id

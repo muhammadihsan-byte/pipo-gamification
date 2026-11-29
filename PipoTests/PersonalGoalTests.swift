@@ -6,6 +6,211 @@ import XCTest
 @testable import Pipo
 
 final class PersonalGoalTests: XCTestCase {
+    @MainActor
+    func testFeatureCompleteExactCurrencyRestorePreservesCentsAndXP() throws {
+        let schema = Schema([PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let ctx = ModelContext(container)
+        let owner = UUID(), goalID = UUID(), remoteID = UUID()
+        let time = ISO8601DateFormatter().date(from: "2026-11-20T00:00:00Z")!
+        let goal = PersonalGoal(id: goalID, title: "Camera", category: .gadget, targetAmount: 1,
+            currentAmount: 0.02, currencyCode: "USD", targetMinorUnits: 100,
+            recordedMinorUnits: 2, targetDate: time.addingTimeInterval(86400), ownerUserID: owner)
+        ctx.insert(goal)
+        let pending = SavingTransaction(goalId: goalID, amount: 0.02, amountMinorUnits: 2,
+            currencyCode: "USD", xpEarned: 3, date: time, userID: owner)
+        ctx.insert(pending)
+        ctx.insert(UserProfile(userID: owner, totalXP: 3))
+        try ctx.save()
+        let snapshot = try JSONDecoder().decode(SavingExactContributionSnapshot.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "goal_id":goalID.uuidString,"user_id":owner.uuidString,"currency_code":"USD",
+                "contributions":[["id":remoteID.uuidString,"goal_id":goalID.uuidString,
+                    "user_id":owner.uuidString,"amount":0.01,"xp_earned":7,"date":"2026-11-20T00:00:00Z"]],
+                "adjustments":[]
+            ]))
+        XCTAssertThrowsError(try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: owner, currentOwner: { owner }, approved: false, container: container))
+        XCTAssertThrowsError(try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: owner, currentOwner: { UUID() }, approved: true, container: container))
+        let result = try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: owner, currentOwner: { owner }, approved: true, container: container)
+        XCTAssertEqual(result.unionMinor, 3)
+        XCTAssertEqual(result.historicalXP, 10)
+        XCTAssertEqual(result.localOnly.map(\.id), [pending.id])
+        XCTAssertEqual(try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: owner, currentOwner: { owner }, approved: true, container: container), result)
+        let read = ModelContext(container)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<PersonalGoal>()).first?.exactRecordedMinor, 3)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<SavingTransaction>()).count, 2)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<UserProfile>()).first?.totalXP, 3)
+    }
+
+
+    @MainActor
+    func testFeatureCompleteAdjustmentCommitPreservesOriginalHistoryAndRejectsStaleCloud() throws {
+        let schema = Schema([PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let ctx = ModelContext(container)
+        let owner = UUID(), gid = UUID(), sid = UUID(), outID = UUID(), fixID = UUID()
+        let date = "2026-11-20T00:00:00Z"
+        let time = ISO8601DateFormatter().date(from: date)!
+        let goal = PersonalGoal(id: gid, title: "Trip", category: .trip, targetAmount: 1000,
+            currentAmount: 100, currencyCode: "IDR", targetMinorUnits: 1000,
+            recordedMinorUnits: 100, targetDate: time, ownerUserID: owner)
+        ctx.insert(goal)
+        ctx.insert(SavingTransaction(id: sid, goalId: gid, amount: 100, amountMinorUnits: 100,
+            currencyCode: "IDR", xpEarned: 7, date: time, userID: owner))
+        try ctx.save()
+        let contribution = SavingLedgerCloudContribution(id: sid, goalID: gid, userID: owner, amount: 100, xpEarned: 7, date: date)
+        let out = SavingLedgerCloudAdjustment(id: outID, goalID: gid, userID: owner, kind: "money_out",
+            amount: 40, correctsEventID: nil, createdAt: date)
+        let fix = SavingLedgerCloudAdjustment(id: fixID, goalID: gid, userID: owner, kind: "correction",
+            amount: 10, correctsEventID: outID, createdAt: date, correctedAmount: 30)
+        let cloud = SavingLedgerCloudSnapshotEnvelope(goalID: gid, userID: owner, contributions: [contribution], adjustments: [out,fix])
+        let result = try SavingAdjustmentLocalCommit.commit(cloud: cloud, goalID: gid, ownerID: owner,
+            currentOwner: { owner }, approved: true, container: container)
+        XCTAssertEqual(result.netRecorded, 70)
+        XCTAssertEqual(result.earnedXP, 7)
+        XCTAssertEqual(try SavingAdjustmentLocalCommit.commit(cloud: cloud, goalID: gid, ownerID: owner,
+            currentOwner: { owner }, approved: true, container: container), result)
+        let stale = SavingLedgerCloudSnapshotEnvelope(goalID: gid, userID: owner, contributions: [contribution], adjustments: [out])
+        XCTAssertThrowsError(try SavingAdjustmentLocalCommit.commit(cloud: stale, goalID: gid, ownerID: owner,
+            currentOwner: { owner }, approved: true, container: container))
+        let read = ModelContext(container)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<PersonalGoal>()).first?.exactRecordedMinor, 70)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<SavingTransaction>()).count, 1)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<SavingTransaction>()).first?.xpEarned, 7)
+    }
+
+
+    @MainActor
+    func testFeatureCompleteContributionRestoreRetainsPendingLocalEventsAndIsIdempotent() throws {
+        let schema = Schema([PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let writer = ModelContext(container)
+        writer.autosaveEnabled = false
+        let owner = UUID(), gid = UUID(), remoteID = UUID()
+        let date = ISO8601DateFormatter().date(from: "2026-11-20T00:00:00Z")!
+        let goal = PersonalGoal(id: gid, title: "Trip", category: .trip,
+            targetAmount: 1_000, currentAmount: 100, currencyCode: "IDR",
+            targetMinorUnits: 1_000, recordedMinorUnits: 100,
+            targetDate: date.addingTimeInterval(86400), ownerUserID: owner)
+        writer.insert(goal)
+        let pending = SavingTransaction(goalId: gid, amount: 100, amountMinorUnits: 100,
+            currencyCode: "IDR", xpEarned: 3, date: date, userID: owner)
+        writer.insert(pending)
+        try writer.save()
+        let remote = SavingLedgerCloudContribution(id: remoteID, goalID: gid, userID: owner,
+            amount: 200, xpEarned: 7, date: "2026-11-20T00:00:00Z")
+        let cloud = SavingLedgerCloudSnapshotEnvelope(goalID: gid, userID: owner,
+            contributions: [remote], adjustments: [])
+        XCTAssertThrowsError(try SavingContributionRestoreCommit.commit(cloud: cloud, goalID: gid,
+            ownerID: owner, currentOwner: { owner }, approved: false, container: container))
+        XCTAssertThrowsError(try SavingContributionRestoreCommit.commit(cloud: cloud, goalID: gid,
+            ownerID: owner, currentOwner: { UUID() }, approved: true, container: container))
+        let result = try SavingContributionRestoreCommit.commit(cloud: cloud, goalID: gid,
+            ownerID: owner, currentOwner: { owner }, approved: true, container: container)
+        XCTAssertEqual(result.localOnly, [pending.id])
+        XCTAssertEqual(result.matched, [remoteID])
+        XCTAssertTrue(result.remoteOnly.isEmpty)
+        let replay = try SavingContributionRestoreCommit.commit(cloud: cloud, goalID: gid,
+            ownerID: owner, currentOwner: { owner }, approved: true, container: container)
+        XCTAssertEqual(result, replay)
+        let read = ModelContext(container)
+        let rows = try read.fetch(FetchDescriptor<SavingTransaction>())
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.first(where: { $0.id == remoteID })?.xpEarned, 7)
+        XCTAssertEqual(rows.first(where: { $0.id == pending.id })?.xpEarned, 3)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<PersonalGoal>()).first?.exactRecordedMinor, 300)
+        let adjustment = SavingLedgerCloudAdjustment(id: UUID(), goalID: gid, userID: owner,
+            kind: "money_out", amount: 10, correctsEventID: nil, createdAt: "2026-11-20T00:00:00Z")
+        let adjusted = SavingLedgerCloudSnapshotEnvelope(goalID: gid, userID: owner,
+            contributions: [remote], adjustments: [adjustment])
+        XCTAssertThrowsError(try SavingContributionRestoreCommit.commit(cloud: adjusted, goalID: gid,
+            ownerID: owner, currentOwner: { owner }, approved: true, container: container)) {
+            XCTAssertEqual($0 as? SavingCloudRestoreDiffError, .adjustmentsRequireReconciliation)
+        }
+    }
+
+
+    @MainActor
+    func testFeatureCompleteBudgetCommitPreservesSavingHistoryAndRejectsLocalConflict() throws {
+        let schema = Schema([PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let writer = ModelContext(container)
+        writer.autosaveEnabled = false
+        let owner = UUID(), gid = UUID(), itemID = UUID(), requestID = UUID()
+        let date = Date(timeIntervalSince1970: 1_810_000_000)
+        let goal = PersonalGoal(id: gid, title: "Camera", category: .gadget,
+            targetAmount: 100, currentAmount: 25, currencyCode: "USD",
+            targetMinorUnits: 10_000, recordedMinorUnits: 2_500, targetDate: date,
+            rhythm: .weekly, preferredSavingDay: 2, ownerUserID: owner)
+        writer.insert(goal)
+        let originalItem = SubItem(id: itemID, title: "Camera", amount: 100,
+                                  amountMinorUnits: 10_000, isCompleted: true, goal: goal)
+        writer.insert(originalItem)
+        goal.subItems = [originalItem]
+        let contribution = SavingTransaction(goalId: gid, amount: 25, amountMinorUnits: 2_500,
+            currencyCode: "USD", xpEarned: 7, userID: owner)
+        writer.insert(contribution)
+        try writer.save()
+        let baseline = try SavingPlanBudgetV2LocalCommit.projection(goal, ownerID: owner)
+        let item = try SavingPlanBudgetV2Item(id: itemID, title: "Camera", minorUnits: 12_000,
+            currencyCode: "USD", isCompleted: true)
+        let request = try SavingPlanBudgetV2Request(requestID: requestID, goalID: gid,
+            expectedRevision: 0, ownerID: owner, currencyCode: "USD", targetMinorUnits: 12_000,
+            targetDate: date, rhythm: "monthly", preferredSavingDay: 15,
+            plannedContributionMinorUnits: nil, items: [item],
+            cloudBudgetNeedsReview: true, userReviewedBudget: true)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let journal = SavingPlanBudgetV2IntentJournal(directory: folder)
+        try journal.recordLocalBaseline(baseline, request: request, ownerID: owner)
+        let receipt = try JSONDecoder().decode(SavingPlanBudgetV2WireResponse.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "status":"applied","request_id":requestID.uuidString,"goal_id":gid.uuidString,
+                "accepted_revision":1,"currency_code":"USD","budget_snapshot_state":"synced",
+                "target_amount":120,"target_date":request.targetDate,"rhythm":"monthly",
+                "preferred_saving_day":15,"items":[["id":itemID.uuidString,"title":"Camera","amount":120,"is_completed":true]]
+            ]))
+        try journal.recordVerifiedResponse(receipt, requestID: requestID, ownerID: owner, authenticatedOwnerID: owner)
+        let cloud = try JSONDecoder().decode(SavingPlanBudgetV2CloudSnapshot.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "status":"snapshot","goal_id":gid.uuidString,"plan_revision":1,
+                "currency_code":"USD","budget_snapshot_state":"synced","target_amount":120,
+                "target_date":request.targetDate,"rhythm":"monthly","preferred_saving_day":15,
+                "items":[["id":itemID.uuidString,"title":"Camera","amount":120,"is_completed":true]]
+            ]))
+        try journal.recordAuthenticatedCurrentReadback(cloud, requestID: requestID,
+            ownerID: owner, authenticatedOwnerID: owner)
+        // A newer on-device edit must not be overwritten.
+        goal.preferredSavingDay = 3
+        try writer.save()
+        XCTAssertThrowsError(try SavingPlanBudgetV2LocalCommit.commitVerified(request: request,
+            cloud: cloud, ownerID: owner, currentOwner: { owner }, container: container, journal: journal))
+        XCTAssertEqual(try journal.all(for: owner).first?.state, .verified)
+        goal.preferredSavingDay = 2
+        try writer.save()
+        try SavingPlanBudgetV2LocalCommit.commitVerified(request: request, cloud: cloud,
+            ownerID: owner, currentOwner: { owner }, container: container, journal: journal)
+        let read = ModelContext(container)
+        let persisted = try XCTUnwrap(read.fetch(FetchDescriptor<PersonalGoal>()).first)
+        XCTAssertEqual(persisted.exactTargetMinor, 12_000)
+        XCTAssertEqual(persisted.exactRecordedMinor, 2_500)
+        XCTAssertEqual(persisted.rhythm, .monthly)
+        XCTAssertEqual(persisted.subItems.first?.id, itemID)
+        XCTAssertEqual(persisted.subItems.first?.isCompleted, true)
+        let savings = try read.fetch(FetchDescriptor<SavingTransaction>())
+        XCTAssertEqual(savings.count, 1)
+        XCTAssertEqual(savings.first?.xpEarned, 7)
+        XCTAssertEqual(savings.first?.amountMinorUnits, 2_500)
+        XCTAssertEqual(try journal.all(for: owner).first?.state, .reconciled)
+        XCTAssertTrue(try journal.pending(for: owner).isEmpty)
+        try SavingPlanBudgetV2LocalCommit.commitVerified(request: request, cloud: cloud,
+            ownerID: owner, currentOwner: { owner }, container: container, journal: journal)
+    }
+
 
     #if PIPO_ISSUE80_BRIDGE
     /// Native signed-bridge candidate recovery: this verifies iOS journal
@@ -1647,7 +1852,7 @@ extension PersonalGoalTests {
             goalID: request.goalID, userID: owner,
             contributions: [], adjustments: []
         )
-        XCTAssertThrowsError(try journal.finishVerifiedReadback(
+        XCTAssertThrowsError(try journal.verifiedReadback(
             requestID: request.requestID, cloud: emptyCloud, ownerID: owner
         ))
         XCTAssertEqual(try journal.all(for: owner).count, 1)
@@ -1664,13 +1869,14 @@ extension PersonalGoalTests {
                 correctsEventID: nil, createdAt: "2026-11-20T00:10:00.000Z"
             )]
         )
-        let snapshot = try journal.finishVerifiedReadback(
+        let snapshot = try journal.verifiedReadback(
             requestID: request.requestID, cloud: snapshotCloud,
             ownerID: owner
         )
         XCTAssertEqual(snapshot.netRecorded, 50_000)
         XCTAssertEqual(snapshot.earnedXP, 300)
-        XCTAssertTrue(try journal.all(for: owner).isEmpty)
+        XCTAssertEqual(try journal.all(for: owner).first?.state, .acknowledged)
+        XCTAssertEqual(try journal.all(for: owner).count, 1)
     }
 
     @MainActor
