@@ -103,6 +103,7 @@ enum AccountDeletionLocalData {
         }
         try context.save()
         OnboardingProfileStore.delete(for: userID, in: defaults)
+        PipoReminderPreferenceStore.delete(for: userID, in: defaults)
 
         var ids = Set(defaults.stringArray(forKey: pendingKey) ?? [])
         ids.remove(userID.uuidString.lowercased())

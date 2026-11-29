@@ -25,6 +25,12 @@ struct DashboardView: View {
     private let onCreateGoal: () -> Void
     private let onDeleteAccount: () -> Void
     private let onSignOut: () -> Void
+    private let reminderPreference: PipoReminderPreference
+    private let reminderMessage: String
+    private let reminderPermissionPending: Bool
+    private let remindersAvailable: Bool
+    private let onReminderToggle: (Bool) -> Void
+    private let onReminderTime: (Date) -> Void
     private let onSavingCompleted: (SavingTransaction, PersonalGoal, Int, Int, [PipoBadge], Bool) -> Void
 
     @Environment(\.modelContext) private var modelContext
@@ -62,6 +68,12 @@ struct DashboardView: View {
         onCreateGoal: @escaping () -> Void,
         onDeleteAccount: @escaping () -> Void = {},
         onSignOut: @escaping () -> Void = {},
+        reminderPreference: PipoReminderPreference = .disabled,
+        reminderMessage: String = "",
+        reminderPermissionPending: Bool = false,
+        remindersAvailable: Bool = false,
+        onReminderToggle: @escaping (Bool) -> Void = { _ in },
+        onReminderTime: @escaping (Date) -> Void = { _ in },
         onSavingCompleted: @escaping (SavingTransaction, PersonalGoal, Int, Int, [PipoBadge], Bool) -> Void = {
             _, _, _, _, _, _ in
         }
@@ -69,6 +81,12 @@ struct DashboardView: View {
         self.onCreateGoal = onCreateGoal
         self.onDeleteAccount = onDeleteAccount
         self.onSignOut = onSignOut
+        self.reminderPreference = reminderPreference
+        self.reminderMessage = reminderMessage
+        self.reminderPermissionPending = reminderPermissionPending
+        self.remindersAvailable = remindersAvailable
+        self.onReminderToggle = onReminderToggle
+        self.onReminderTime = onReminderTime
         self.onSavingCompleted = onSavingCompleted
     }
 
@@ -990,6 +1008,35 @@ struct DashboardView: View {
                 .foregroundStyle(PipoTheme.muted)
             Divider()
                 .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Saving reminders")
+                    .font(.headline)
+                    .foregroundStyle(PipoTheme.ink)
+                Toggle("Remind me to save", isOn: Binding(get: { reminderPreference.enabled },
+                    set: onReminderToggle))
+                    .frame(minHeight: 44)
+                    .disabled(reminderPermissionPending || !remindersAvailable)
+                    .accessibilityIdentifier("pipo.profile.reminderToggle")
+                if reminderPreference.enabled {
+                    DatePicker("Reminder time", selection: Binding(get: {
+                        Calendar.current.date(bySettingHour: reminderPreference.hour, minute: reminderPreference.minute,
+                                              second: 0, of: Date()) ?? Date()
+                    }, set: onReminderTime), displayedComponents: .hourAndMinute)
+                        .frame(minHeight: 44)
+                        .disabled(reminderPermissionPending || !remindersAvailable)
+                        .accessibilityIdentifier("pipo.profile.reminderTime")
+                }
+                Text("A gentle reminder for your next scheduled personal saves. Flexible plans stay pressure-free. Open Pipo to refresh upcoming reminders.")
+                    .font(.footnote)
+                    .foregroundStyle(PipoTheme.muted)
+                if !reminderMessage.isEmpty {
+                    Text(reminderMessage)
+                        .font(.footnote)
+                        .foregroundStyle(PipoTheme.muted)
+                        .accessibilityIdentifier("pipo.profile.reminderStatus")
+                }
+            }
+            Divider()
             VStack(alignment: .leading, spacing: 10) {
                 Text("Account & privacy")
                     .font(.headline)

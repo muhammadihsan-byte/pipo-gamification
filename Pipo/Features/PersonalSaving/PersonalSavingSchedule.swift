@@ -223,6 +223,47 @@ struct PipoReminderReconciliation: Equatable {
     }
 }
 
+// Device-only, explicitly opted-in settings. No auth UUID or goal metadata
+// leaves the device. A malformed stored value fails closed to disabled.
+struct PipoReminderPreference: Equatable {
+    let enabled: Bool
+    let hour: Int
+    let minute: Int
+    static let disabled = Self(enabled: false, hour: 9, minute: 0)
+}
+
+enum PipoReminderPreferenceStore {
+    static func key(_ owner: UUID) -> String {
+        "pipo.reminder.preference." + owner.uuidString.lowercased()
+    }
+
+    static func load(for owner: UUID, in defaults: UserDefaults = .standard) -> PipoReminderPreference {
+        guard let record = defaults.dictionary(forKey: key(owner)),
+              let enabled = record["enabled"] as? Bool,
+              let hour = record["hour"] as? Int, let minute = record["minute"] as? Int,
+              (0...23).contains(hour), (0...59).contains(minute)
+        else { return .disabled }
+        return .init(enabled: enabled, hour: hour, minute: minute)
+    }
+
+    static func save(_ value: PipoReminderPreference, for owner: UUID, in defaults: UserDefaults = .standard) {
+        guard (0...23).contains(value.hour), (0...59).contains(value.minute) else { return }
+        defaults.set(["enabled": value.enabled, "hour": value.hour, "minute": value.minute], forKey: key(owner))
+    }
+
+    static func delete(for owner: UUID, in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key(owner))
+    }
+}
+
+struct PipoReminderRefreshInput: Equatable {
+    let owner: UUID?
+    let enabled: Bool
+    let desired: [PipoReminderPlan]
+    let active: Bool
+    let revision: Int
+}
+
 enum PersonalPlanFormatting {
     static let dateStyle = Date.FormatStyle.dateTime
         .day().month(.wide).year()

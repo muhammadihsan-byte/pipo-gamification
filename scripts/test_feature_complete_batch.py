@@ -164,6 +164,16 @@ import Foundation
         precondition(PipoPaywallBenefit.personalLifetimePro.referenceUSDCents == 2499)
         precondition(PipoPaywallBenefit.personalExtraSlot.referenceUSDCents == 399)
         precondition(PipoPaywallBenefit.groupExtraSlot.referenceUSDCents == 699)
+        let suite = "pipo.reminder.preference.qa.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        precondition(PipoReminderPreferenceStore.load(for:owner,in:defaults) == .disabled)
+        let pref = PipoReminderPreference(enabled:true,hour:18,minute:30)
+        PipoReminderPreferenceStore.save(pref,for:owner,in:defaults)
+        precondition(PipoReminderPreferenceStore.load(for:owner,in:defaults) == pref)
+        precondition(PipoReminderPreferenceStore.load(for:other,in:defaults) == .disabled)
+        PipoReminderPreferenceStore.delete(for:owner,in:defaults)
+        precondition(PipoReminderPreferenceStore.load(for:owner,in:defaults) == .disabled)
         print("PASS: capacity and opt-in reminder dates")
     }
 }
