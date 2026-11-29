@@ -36,6 +36,7 @@ struct DashboardView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(AuthStateManager.self) private var authStateManager
     @Environment(NavigationManager.self) private var navigationManager
+    @Environment(SubscriptionManager.self) private var subscriptionManager
     @Query(sort: \PersonalGoal.createdAt, order: .reverse)
     private var goals: [PersonalGoal]
     @Query(sort: \SavingTransaction.date, order: .reverse)
@@ -854,6 +855,16 @@ struct DashboardView: View {
     private func changeLifecycle(of goal: PersonalGoal, to state: GoalLifecycleState) {
         guard AccountScope.owns(goal, userID: authStateManager.userID) else { return }
         let previous = goal.lifecycleRaw
+        if goal.isGroupGoal, goal.lifecycleState == .archived, state == .active {
+            let count = ownedGoals.filter {
+                $0.id != goal.id && $0.isGroupGoal &&
+                    PipoGroupCreatorCapacity.consumes(status: $0.lifecycleState.rawValue)
+            }.count
+            guard subscriptionManager.canCreateGoal(isGroup: true, activeCount: count) else {
+                saveErrorMessage = "Your group goal capacity is full. Free a group slot before resuming this plan."
+                return
+            }
+        }
         guard goal.transition(to: state) else { return }
         do {
             try modelContext.save()

@@ -232,7 +232,7 @@ struct ReviewGroupSavingView: View {
         do {
             let existingGoals = try writer.fetch(FetchDescriptor<PersonalGoal>())
             let count = AccountScope.visibleGoals(existingGoals, userID: userID)
-                .filter { $0.isGroupGoal && $0.progress < 1 }.count
+                .filter { $0.isGroupGoal && PipoGroupCreatorCapacity.consumes(status: $0.lifecycleState.rawValue) }.count
             guard subscription.canCreateGoal(isGroup: true, activeCount: count) else {
                 busy = false
                 showPaywall = true

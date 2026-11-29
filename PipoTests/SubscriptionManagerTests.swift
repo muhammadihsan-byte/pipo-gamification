@@ -4,6 +4,18 @@ import XCTest
 
 final class SubscriptionManagerTests: XCTestCase {
     @MainActor
+    func testGroupCreatorSlotReusedOnlyWhenArchivedOrComplete() {
+        let manager = SubscriptionManager()
+        func count(_ states: [String]) -> Int {
+            states.filter { PipoGroupCreatorCapacity.consumes(status: $0) }.count
+        }
+        XCTAssertFalse(manager.canCreateGoal(isGroup: true, activeCount: count(["paused"])))
+        XCTAssertTrue(manager.canCreateGoal(isGroup: true, activeCount: count(["archived","completed"])))
+        XCTAssertFalse(manager.canCreateGoal(isGroup: true, activeCount: count(["active","archived"])))
+        XCTAssertFalse(manager.canCreateGoal(isGroup: true, activeCount: count(["unknown"])))
+    }
+
+    @MainActor
     func testFreeTierAllowsTwoPersonalAndOneGroupGoal() {
         let manager = SubscriptionManager()
 

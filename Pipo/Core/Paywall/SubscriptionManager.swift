@@ -145,3 +145,13 @@ enum PipoPaywallBenefit: String, CaseIterable, Sendable {
         return [.personalExtraSlot, .personalLifetimePro]
     }
 }
+
+// #87 local group creator slot policy. Unknown states fail closed.
+enum PipoGroupCreatorCapacity {
+    static func consumes(status: String) -> Bool {
+        switch status {
+        case "completed", "archived": false
+        default: true
+        }
+    }
+}
