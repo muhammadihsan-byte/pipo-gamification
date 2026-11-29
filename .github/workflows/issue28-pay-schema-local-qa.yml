@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "supabase/proposals/issue28_pay_schema_v2_REVIEW_ONLY.sql"
+      - "supabase/proposals/issue17_group_saving_v1_REVIEW_ONLY.sql"
+      - "supabase/local_qa/test_issue17_group_saving_v1.sql"
       - "supabase/local_qa/test_issue28_pay_schema_v2.sql"
       - "scripts/test_issue28_pay_schema_foundation.py"
       - "scripts/local_authenticated_pay_v2_qa.py"
@@ -77,6 +79,12 @@ jobs:
         run: |
           set -euo pipefail
           psql -X -v ON_ERROR_STOP=1 -f supabase/local_qa/test_issue28_pay_schema_v2.sql
+      - name: Test staged Group V1 membership and contribution boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          psql -X -v ON_ERROR_STOP=1 -f supabase/proposals/issue17_group_saving_v1_REVIEW_ONLY.sql
+          psql -X -v ON_ERROR_STOP=1 -f supabase/local_qa/test_issue17_group_saving_v1.sql
       - name: Report exact evidence and limits
         if: always()
         shell: bash

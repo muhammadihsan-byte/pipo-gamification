@@ -20,3 +20,6 @@ Owner authorized batch development, offline QA, no Mac runner until all feature 
 
 ## Guard
 Offline CI and disposable databases only. No production writes, secrets, real customers, App Store Connect, deployment or macOS during development. Keep master PR draft. No final merge until exact-head evidence and owner approval. A native failure may require a second build; skipped QA is not evidence.
+
+## Group V1 review-only candidate
+Added private group/member/contribution tables, owner-bound RPCs, addressed invitations (not delivered links), accepted-member-only snapshots, creator capacity serialized per owner, immutable minor-unit contributions and identical UUID replay, plus disposable SQL acceptance tests. Scope deliberately IDR-only to match existing local group UI. No direct client table access. No production migration or iOS wiring. The foreign keys deliberately RESTRICT account deletion pending approved group retention/erasure policy; this is a hard production blocker, not an acceptable release state. Still need authenticated JWT API tests, concurrent sessions, paid refund/capacity coordination, currency design, delivery/link UX, leave/removal/completion/archive and deletion rules.
