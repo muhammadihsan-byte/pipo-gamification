@@ -236,7 +236,7 @@ as $ledger_snapshot$
        'adjustments', coalesce((
            select jsonb_agg(to_jsonb(a) order by a.created_at, a.id)
            from (
-               select id,goal_id,user_id,kind,amount,corrects_event_id,created_at
+               select id,goal_id,user_id,kind,amount,corrects_event_id,created_at,corrected_amount,note
                from public.saving_adjustments
                where goal_id = g.id and user_id = g.user_id
                order by created_at,id
