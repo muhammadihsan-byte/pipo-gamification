@@ -1035,6 +1035,9 @@ struct PendingSavingPlanBudgetV2Intent: Codable, Equatable, Sendable {
                       localBaseline.currencyCode == currencyCode
                 else { throw SavingPlanBudgetV2JournalError.invalidJournal }
             }
+            if state == .reconciled && localBaseline == nil {
+                throw SavingPlanBudgetV2JournalError.invalidJournal
+            }
             switch state {
             case .staged:
                 guard responseRevision == nil else {
@@ -2922,6 +2925,9 @@ enum SavingCloudRestoreDiffError: Error, Equatable {
     case unsupportedCurrency
     case invalidLocalEntry
     case conflictingEvent
+    case userReviewRequired
+    case adjustmentsRequireReconciliation
+    case localBalanceConflict
 }
 
 enum SavingCloudRestoreDiff {
@@ -3558,6 +3564,22 @@ final class SupabaseService {
         }
         return try SavingCloudRestoreDiff.prepare(goalID: goalID, ownerID: ownerID,
             currency: currency, local: local, cloud: cloud)
+    }
+
+    /// Staging only: restore verified contribution history for an existing
+    /// personal IDR goal. Explicit review and a fresh owner snapshot are
+    /// mandatory; adjustments and full-account restoration remain blocked.
+    func stageOnlyCommitContributionRestore(
+        goalID: UUID, ownerID: UUID, approved: Bool, container: ModelContainer
+    ) async throws -> SavingCloudRestorePreview {
+        guard approved else { throw SavingCloudRestoreDiffError.userReviewRequired }
+        guard client.auth.currentUser?.id == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        let cloud = try await fetchAtomicSavingLedgerSnapshot(goalID: goalID)
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        return try SavingContributionRestoreCommit.commit(cloud: cloud, goalID: goalID,
+            ownerID: ownerID, currentOwner: { self.client.auth.currentUser?.id },
+            approved: approved, container: container)
     }
 
     /// Staging only. No production caller, no local plan or history mutation.
