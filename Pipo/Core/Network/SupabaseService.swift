@@ -1514,6 +1514,88 @@ struct SavingGoalAuthoritativeCloudRow: Decodable, Sendable {
     }
 }
 
+/// Bounded account inventory for recovery review. This is not proof of a
+/// complete account backup: profile, groups, photos, lifecycle and history
+/// are intentionally not inferred from goal metadata. No local data changes.
+enum SavingAccountRecoveryInventoryError: Error, Equatable {
+    case accountChanged
+    case tooManyGoals
+    case invalidMetadata
+    case duplicateGoal
+    case conflictingLocalOwner
+}
+
+struct SavingAccountRecoveryInventory {
+    struct LocalIdentity {
+        let goalID: UUID
+        let ownerID: UUID?
+        let isGroup: Bool
+    }
+    struct Candidate {
+        let metadata: SavingGoalAuthoritativeCloudRow
+        let targetMinor: Int64
+        let startDate: Date
+        let targetDate: Date
+        let plannedMinor: Int64?
+    }
+    let cloudOnly: [Candidate]
+    let sharedIDs: [UUID]
+    let localOnlyIDs: [UUID]
+
+    static func prepare(owner: UUID, authenticatedOwner: UUID?,
+                        remote: [SavingGoalAuthoritativeCloudRow],
+                        local: [LocalIdentity]) throws -> Self {
+        guard authenticatedOwner == owner else { throw SavingAccountRecoveryInventoryError.accountChanged }
+        guard remote.count <= 500, local.count <= 10_000 else {
+            throw SavingAccountRecoveryInventoryError.tooManyGoals
+        }
+        var remoteIDs = Set<UUID>(), localIDs = Set<UUID>()
+        let localPersonal = local.filter { $0.ownerID == owner && !$0.isGroup }
+        for item in localPersonal {
+            guard localIDs.insert(item.goalID).inserted else { throw SavingAccountRecoveryInventoryError.duplicateGoal }
+        }
+        func parse(_ value: String) -> Date? {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = formatter.date(from: value) { return date }
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter.date(from: value)
+        }
+        var missing = [Candidate](), shared = [UUID]()
+        for row in remote {
+            guard row.ownerID == owner, row.planRevision >= 0,
+                  row.currencyCode == row.currencyCode.uppercased(),
+                  let target = PipoGoalCurrency.minorUnits(row.targetAmount, code: row.currencyCode),
+                  target > 0, let start = parse(row.startDate), let due = parse(row.targetDate)
+            else { throw SavingAccountRecoveryInventoryError.invalidMetadata }
+            guard remoteIDs.insert(row.goalID).inserted else { throw SavingAccountRecoveryInventoryError.duplicateGoal }
+            let matches = local.filter { $0.goalID == row.goalID }
+            guard matches.count <= 1, matches.allSatisfy({ $0.ownerID == owner && !$0.isGroup })
+            else { throw SavingAccountRecoveryInventoryError.conflictingLocalOwner }
+            let planned = row.plannedContributionOverride.flatMap {
+                PipoGoalCurrency.minorUnits($0, code: row.currencyCode)
+            }
+            guard row.plannedContributionOverride == nil || (planned ?? 0) > 0
+            else { throw SavingAccountRecoveryInventoryError.invalidMetadata }
+            // Reuse the existing canonical currency and scheduling contract.
+            let checked = try SavingGoalCreateOnlyRequest(goalID: row.goalID, ownerID: owner,
+                title: row.title, category: row.category, customCategory: row.customCategory,
+                targetMinorUnits: target, currencyCode: row.currencyCode, startDate: start,
+                targetDate: due, rhythm: row.rhythm, preferredSavingDay: row.preferredSavingDay,
+                plannedContributionMinorUnits: planned)
+            guard checked.title == row.title, checked.customCategory == row.customCategory
+            else { throw SavingAccountRecoveryInventoryError.invalidMetadata }
+            if localIDs.contains(row.goalID) { shared.append(row.goalID) }
+            else { missing.append(.init(metadata: row, targetMinor: target, startDate: start,
+                                        targetDate: due, plannedMinor: planned)) }
+        }
+        let order: (UUID, UUID) -> Bool = { $0.uuidString < $1.uuidString }
+        return .init(cloudOnly: missing.sorted { order($0.metadata.goalID, $1.metadata.goalID) },
+                     sharedIDs: shared.sorted(by: order),
+                     localOnlyIDs: localIDs.subtracting(remoteIDs).sorted(by: order))
+    }
+}
+
 enum SavingGoalCreateReadbackVerifier {
     private static func parseInstant(_ value: String) -> Date? {
         let seconds = ISO8601DateFormatter()
@@ -3895,6 +3977,25 @@ final class SupabaseService {
         try await client.from("saving_goals")
             .insert(request)
             .execute()
+    }
+
+    /// Staging-only bounded metadata inventory. This never restores, uploads,
+    /// deletes, grants XP or treats missing cloud rows as deleted goals.
+    func stageOnlyAccountRecoveryInventory(ownerID: UUID, local: [SavingAccountRecoveryInventory.LocalIdentity]) async throws -> SavingAccountRecoveryInventory {
+        guard client.auth.currentUser?.id == ownerID else { throw SavingAccountRecoveryInventoryError.accountChanged }
+        let remote = try await stageOnlyFetchGoalInventory(ownerID: ownerID)
+        try Task.checkCancellation()
+        return try SavingAccountRecoveryInventory.prepare(owner: ownerID,
+            authenticatedOwner: client.auth.currentUser?.id, remote: remote, local: local)
+    }
+
+    private nonisolated func stageOnlyFetchGoalInventory(ownerID: UUID) async throws -> [SavingGoalAuthoritativeCloudRow] {
+        try await client.from("saving_goals")
+            .select("id,user_id,title,category,custom_category,target_amount,currency_code,start_date,target_date,rhythm,preferred_saving_day,planned_contribution_override,plan_revision")
+            .eq("user_id", value: ownerID.uuidString)
+            .order("id", ascending: true)
+            .limit(501)
+            .execute().value
     }
 
     private nonisolated func issue80FetchOwnedCreateGoal(

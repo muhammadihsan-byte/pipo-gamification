@@ -75,6 +75,44 @@ func mustReject(_ expectation: SavingGoalCreateContractError,
     }
 }
 let canonical = try serverRow()
+let localOnly = UUID()
+let recovery = try SavingAccountRecoveryInventory.prepare(owner: ownerID,
+    authenticatedOwner: ownerID, remote: [canonical],
+    local: [.init(goalID: localOnly, ownerID: ownerID, isGroup: false)])
+require(recovery.cloudOnly.count == 1 && recovery.cloudOnly[0].targetMinor == 30,
+        "Missing remote metadata uses exact USD cents")
+require(recovery.localOnlyIDs == [localOnly] && recovery.sharedIDs.isEmpty,
+        "Local-only goal must not be deleted")
+let shared = try SavingAccountRecoveryInventory.prepare(owner: ownerID,
+    authenticatedOwner: ownerID, remote: [try serverRow(["plan_revision": 3])],
+    local: [.init(goalID: goalID, ownerID: ownerID, isGroup: false)])
+require(shared.sharedIDs == [goalID] && shared.cloudOnly.isEmpty,
+        "Existing goal must not be replaced")
+func inventoryRejects(_ error: SavingAccountRecoveryInventoryError, _ action: () throws -> Void) {
+    do { try action(); fatalError("Expected inventory rejection") }
+    catch let got as SavingAccountRecoveryInventoryError { require(got == error, "Wrong inventory error") }
+    catch { fatalError("Unexpected inventory error \(error)") }
+}
+inventoryRejects(.conflictingLocalOwner) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: ownerID,
+        remote: [canonical], local: [.init(goalID: goalID, ownerID: nil, isGroup: false)])
+}
+inventoryRejects(.invalidMetadata) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: ownerID,
+        remote: [try serverRow(["user_id":foreignOwner.uuidString])], local: [])
+}
+inventoryRejects(.duplicateGoal) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: ownerID,
+        remote: [canonical,canonical], local: [])
+}
+inventoryRejects(.accountChanged) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: foreignOwner,
+        remote: [canonical], local: [])
+}
+inventoryRejects(.tooManyGoals) {
+    _ = try SavingAccountRecoveryInventory.prepare(owner: ownerID, authenticatedOwner: ownerID,
+        remote: Array(repeating:canonical,count:501), local: [])
+}
 try SavingGoalCreateReadbackVerifier.verify(
     canonical, for: request, authenticatedOwnerID: ownerID
 )

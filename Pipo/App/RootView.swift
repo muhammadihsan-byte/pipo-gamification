@@ -85,6 +85,17 @@ struct RootView: View {
             )
         )
         _subscriptionManager = State(initialValue: SubscriptionManager())
+        #if DEBUG
+        // Synthetic UI QA must never construct a live backend client, even
+        // if runner credentials or a cached SDK session exist. This protects
+        // every future callback, not only the known saving upload paths.
+        if qaSignedIn || args.contains("-pipo-auth-qa") {
+            _supabaseService = State(initialValue: nil)
+            _storeKitManager = State(initialValue: StoreKitManager())
+            supabaseConfigurationError = "Backend disabled in synthetic QA."
+            return
+        }
+        #endif
         do {
             let service = try SupabaseService.fromEnvironment()
             _supabaseService = State(initialValue: service)

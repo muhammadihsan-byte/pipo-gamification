@@ -32,6 +32,20 @@ class FeatureCompleteBatch(unittest.TestCase):
         self.assertIn("testFeatureCompleteAdjustmentCommitPreservesOriginalHistoryAndRejectsStaleCloud", script)
         self.assertNotIn("SWIFT_ACTIVE_COMPILATION_CONDITIONS=", script)
 
+    def test_synthetic_ui_fixture_never_constructs_live_client(self):
+        root = (ROOT / "Pipo/App/RootView.swift").read_text()
+        init = root.split("    init(", 1)[1].split("    var body:", 1)[0]
+        branch = init.split("if qaSignedIn || args.contains", 1)[1].split("#endif", 1)[0]
+        self.assertIn("_supabaseService = State(initialValue: nil)", branch)
+        self.assertIn("_storeKitManager = State(initialValue: StoreKitManager())", branch)
+        self.assertIn("return", branch)
+        self.assertLess(init.index("if qaSignedIn ||"), init.index("SupabaseService.fromEnvironment()"))
+        for fixture in ("-pipo-visual-qa", "-pipo-account-qa", "-pipo-onboarding-qa",
+                        "-pipo-onboarding-qa-returning", "-pipo-dashboard-qa",
+                        "-pipo-global-currency-qa", "-pipo-auth-qa"):
+            self.assertIn(fixture, init)
+        self.assertNotIn("SupabaseService.fromEnvironment()", branch)
+
     def test_free_tier_and_disabled_checkout(self):
         capacity = (ROOT / "Pipo/Core/Paywall/SubscriptionManager.swift").read_text()
         storekit = (ROOT / "Pipo/Core/Paywall/StoreKitManager.swift").read_text()
