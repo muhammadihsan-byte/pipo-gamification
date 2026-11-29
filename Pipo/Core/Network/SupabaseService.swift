@@ -1596,6 +1596,135 @@ struct SavingAccountRecoveryInventory {
     }
 }
 
+/// Exact-currency, contribution-only recovery from the same atomic RPC.
+/// A distinct DTO keeps the existing IDR-only adjustment client unchanged.
+/// No exchange rates, Double accumulation or implicit adjustment migration.
+struct SavingExactContributionSnapshot: Decodable, Sendable {
+    struct Row: Decodable, Sendable {
+        let id: UUID
+        let goalID: UUID
+        let userID: UUID
+        let amount: Decimal
+        let xpEarned: Int
+        let date: String
+        enum CodingKeys: String, CodingKey {
+            case id, amount, date
+            case goalID = "goal_id"
+            case userID = "user_id"
+            case xpEarned = "xp_earned"
+        }
+    }
+    struct AdjustmentMarker: Decodable, Sendable { let id: UUID }
+    let goalID: UUID
+    let userID: UUID
+    let currencyCode: String
+    let contributions: [Row]
+    let adjustments: [AdjustmentMarker]
+    enum CodingKeys: String, CodingKey {
+        case goalID = "goal_id"
+        case userID = "user_id"
+        case currencyCode = "currency_code"
+        case contributions, adjustments
+    }
+}
+
+enum SavingExactRecoveryError: Error, Equatable {
+    case accountChanged
+    case invalidSnapshot
+    case adjustmentReviewRequired
+    case invalidAmount
+    case invalidDate
+    case duplicateEvent
+    case conflictingLocalEvent
+}
+
+struct SavingExactRecoveryPreview: Equatable {
+    struct Entry: Equatable {
+        let id: UUID
+        let goalID: UUID
+        let ownerID: UUID
+        let currencyCode: String
+        let minor: Int64
+        let xp: Int
+        let date: Date
+    }
+    let remoteOnly: [Entry]
+    let localOnly: [Entry]
+    let matchedIDs: [UUID]
+    let verifiedRemoteMinor: Int64
+    let unionMinor: Int64
+    let historicalXP: Int
+
+    static func prepare(goalID: UUID, owner: UUID, authenticatedOwner: UUID?,
+                        currency: String, remote: SavingExactContributionSnapshot,
+                        local: [Entry]) throws -> Self {
+        guard authenticatedOwner == owner else { throw SavingExactRecoveryError.accountChanged }
+        guard remote.goalID == goalID, remote.userID == owner,
+              currency == currency.uppercased(), PipoGoalCurrency.isSupported(currency),
+              remote.currencyCode == currency,
+              remote.contributions.count <= 10_000, local.count <= 10_000
+        else { throw SavingExactRecoveryError.invalidSnapshot }
+        guard remote.adjustments.isEmpty else { throw SavingExactRecoveryError.adjustmentReviewRequired }
+        func parse(_ date: String) throws -> Date {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let instant = formatter.date(from: date) { return instant }
+            formatter.formatOptions = [.withInternetDateTime]
+            guard let instant = formatter.date(from: date) else { throw SavingExactRecoveryError.invalidDate }
+            return instant
+        }
+        func validate(_ entry: Entry) throws {
+            guard entry.goalID == goalID, entry.ownerID == owner, entry.currencyCode == currency,
+                  entry.minor > 0, entry.xp >= 0, entry.date.timeIntervalSince1970.isFinite,
+                  PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(entry.minor, code: currency),
+                                              code: currency) == entry.minor
+            else { throw SavingExactRecoveryError.invalidSnapshot }
+        }
+        var byRemote = [UUID: Entry](), byLocal = [UUID: Entry]()
+        var cloudMinor: Int64 = 0, cloudXP = 0
+        for row in remote.contributions {
+            guard let minor = PipoGoalCurrency.minorUnits(row.amount, code: currency)
+            else { throw SavingExactRecoveryError.invalidAmount }
+            let entry = Entry(id: row.id, goalID: row.goalID, ownerID: row.userID,
+                              currencyCode: currency, minor: minor, xp: row.xpEarned,
+                              date: try parse(row.date))
+            try validate(entry)
+            guard byRemote.updateValue(entry, forKey: entry.id) == nil else { throw SavingExactRecoveryError.duplicateEvent }
+            let (sum, overflow) = cloudMinor.addingReportingOverflow(minor)
+            let (xp, xpOverflow) = cloudXP.addingReportingOverflow(entry.xp)
+            guard !overflow, !xpOverflow,
+                  PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(sum, code: currency),
+                                              code: currency) == sum
+            else { throw SavingExactRecoveryError.invalidAmount }
+            cloudMinor = sum; cloudXP = xp
+        }
+        var union = cloudMinor, xp = cloudXP
+        let timestamp = ISO8601DateFormatter()
+        for entry in local {
+            try validate(entry)
+            guard byLocal.updateValue(entry, forKey: entry.id) == nil else { throw SavingExactRecoveryError.duplicateEvent }
+            if let other = byRemote[entry.id] {
+                guard other.minor == entry.minor, other.xp == entry.xp,
+                      timestamp.string(from: other.date) == timestamp.string(from: entry.date)
+                else { throw SavingExactRecoveryError.conflictingLocalEvent }
+            } else {
+                let (sum, overflow) = union.addingReportingOverflow(entry.minor)
+                let (nextXP, xpOverflow) = xp.addingReportingOverflow(entry.xp)
+                guard !overflow, !xpOverflow,
+                      PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(sum, code: currency),
+                                                  code: currency) == sum
+                else { throw SavingExactRecoveryError.invalidAmount }
+                union = sum; xp = nextXP
+            }
+        }
+        let order: (Entry, Entry) -> Bool = { $0.id.uuidString < $1.id.uuidString }
+        return .init(remoteOnly: byRemote.values.filter { byLocal[$0.id] == nil }.sorted(by: order),
+                     localOnly: byLocal.values.filter { byRemote[$0.id] == nil }.sorted(by: order),
+                     matchedIDs: byRemote.keys.filter { byLocal[$0] != nil }.sorted { $0.uuidString < $1.uuidString },
+                     verifiedRemoteMinor: cloudMinor, unionMinor: union, historicalXP: xp)
+    }
+}
+
 enum SavingGoalCreateReadbackVerifier {
     private static func parseInstant(_ value: String) -> Date? {
         let seconds = ISO8601DateFormatter()
@@ -3987,6 +4116,23 @@ final class SupabaseService {
         try Task.checkCancellation()
         return try SavingAccountRecoveryInventory.prepare(owner: ownerID,
             authenticatedOwner: client.auth.currentUser?.id, remote: remote, local: local)
+    }
+
+    /// Read-only exact-currency recovery preview; never enables saving or
+    /// adjusts profile XP. Rejects any adjustment until its own currency-safe
+    /// replay contract is approved.
+    func stageOnlyExactContributionRecovery(goalID: UUID, ownerID: UUID, currency: String,
+        local: [SavingExactRecoveryPreview.Entry]) async throws -> SavingExactRecoveryPreview {
+        guard client.auth.currentUser?.id == ownerID else { throw SavingExactRecoveryError.accountChanged }
+        let snapshot = try await stageOnlyFetchExactContributions(goalID: goalID)
+        try Task.checkCancellation()
+        return try SavingExactRecoveryPreview.prepare(goalID: goalID, owner: ownerID,
+            authenticatedOwner: client.auth.currentUser?.id, currency: currency,
+            remote: snapshot, local: local)
+    }
+
+    private nonisolated func stageOnlyFetchExactContributions(goalID: UUID) async throws -> SavingExactContributionSnapshot {
+        try await client.rpc("get_saving_ledger_snapshot", params: ["p_goal_id": goalID.uuidString]).execute().value
     }
 
     private nonisolated func stageOnlyFetchGoalInventory(ownerID: UUID) async throws -> [SavingGoalAuthoritativeCloudRow] {

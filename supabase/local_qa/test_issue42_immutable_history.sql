@@ -52,6 +52,9 @@ BEGIN
       WHERE id='c2222222-2222-4222-8222-222222222222'
         AND amount=0.01 AND xp_earned=5;
     IF n<>1 THEN RAISE EXCEPTION 'FAIL: saved amount or XP changed'; END IF;
+    IF public.get_saving_ledger_snapshot('c1111111-1111-4111-8111-111111111111')->>'currency_code' IS DISTINCT FROM 'USD'
+       OR (public.get_saving_ledger_snapshot('c1111111-1111-4111-8111-111111111111')->'contributions'->0->>'amount')::numeric IS DISTINCT FROM 0.01::numeric
+    THEN RAISE EXCEPTION 'Exact currency snapshot projection mismatch'; END IF;
 END $qa$;
 RESET ROLE;
 SET ROLE authenticated;

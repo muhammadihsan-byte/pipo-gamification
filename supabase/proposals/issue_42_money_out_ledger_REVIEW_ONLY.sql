@@ -223,6 +223,7 @@ as $ledger_snapshot$
     select jsonb_build_object(
        'goal_id', g.id,
        'user_id', g.user_id,
+       'currency_code', btrim(g.currency_code),
        'contributions', coalesce((
            select jsonb_agg(to_jsonb(s) order by s.date, s.id)
            from (
