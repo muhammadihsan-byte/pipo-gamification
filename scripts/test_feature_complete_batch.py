@@ -16,6 +16,22 @@ class FeatureCompleteBatch(unittest.TestCase):
         self.assertIn('test "$unit_status" -eq 0 && test "$ui_status" -eq 0', source)
         self.assertNotIn("cloudflared", source)
 
+    def test_ephemeral_staging_debug_configuration(self):
+        from scripts.prepare_feature_complete_project import prepare, ORIGINAL, SCOPED
+        source = (ROOT / "Pipo.xcodeproj/project.pbxproj").read_text()
+        patched = prepare(source)
+        self.assertEqual(patched.count(SCOPED), 1)
+        self.assertEqual(patched.replace(SCOPED, ORIGINAL), source)
+        with self.assertRaises(ValueError):
+            prepare(patched)
+        with self.assertRaises(ValueError):
+            prepare(source.replace(ORIGINAL, ""))
+        script = (ROOT / "scripts/feature_complete_native_qa.sh").read_text()
+        self.assertIn("trap restore_project EXIT", script)
+        self.assertIn("prepare_feature_complete_project.py", script)
+        self.assertIn("testFeatureCompleteAdjustmentCommitPreservesOriginalHistoryAndRejectsStaleCloud", script)
+        self.assertNotIn("SWIFT_ACTIVE_COMPILATION_CONDITIONS=", script)
+
     def test_free_tier_and_disabled_checkout(self):
         capacity = (ROOT / "Pipo/Core/Paywall/SubscriptionManager.swift").read_text()
         storekit = (ROOT / "Pipo/Core/Paywall/StoreKitManager.swift").read_text()
