@@ -1168,6 +1168,62 @@ final class SavingPlanBudgetV2IntentJournal {
     }
 }
 
+// MARK: - #80 staged remote submission orchestration
+// A verified cloud readback is NOT a local SwiftData save. The production UI
+// remains review-only and no normal build defines the staging flag.
+@MainActor
+enum SavingPlanBudgetV2Submission {
+    static func reconcile(
+        request: SavingPlanBudgetV2Request,
+        journal: SavingPlanBudgetV2IntentJournal,
+        currentOwner: () -> UUID?,
+        apply: (SavingPlanBudgetV2Request) async throws -> SavingPlanBudgetV2WireResponse,
+        read: (UUID) async throws -> SavingPlanBudgetV2CloudSnapshot
+    ) async throws -> PendingSavingPlanBudgetV2Intent.State {
+        let owner = request.expectedOwnerID
+        func checkOwner() throws {
+            try Task.checkCancellation()
+            guard currentOwner() == owner else {
+                throw SavingPlanBudgetV2JournalError.accountChanged
+            }
+        }
+        func intent() throws -> PendingSavingPlanBudgetV2Intent {
+            guard let entry = try journal.all(for: owner).first(where: {
+                $0.requestID == request.requestID
+            }) else { throw SavingPlanBudgetV2JournalError.unknownIntent }
+            return entry
+        }
+        try checkOwner()
+        var entry = try journal.stage(request, ownerID: owner)
+        switch entry.state {
+        case .discarded:
+            throw SavingPlanBudgetV2JournalError.invalidTransition
+        case .conflicted:
+            return .conflicted
+        case .staged:
+            // The durable exact UUID and payload exist before network I/O.
+            // A timeout leaves the request staged; explicit retry reuses it.
+            let response = try await apply(try entry.checkedRequest(for: owner))
+            try checkOwner()
+            try journal.recordVerifiedResponse(response, requestID: request.requestID,
+                ownerID: owner, authenticatedOwnerID: owner)
+            entry = try intent()
+        case .acknowledged, .verified:
+            break // Never issue another write after a receipt.
+        }
+        if entry.state == .conflicted { return .conflicted }
+        guard entry.state == .acknowledged || entry.state == .verified else {
+            throw SavingPlanBudgetV2JournalError.invalidTransition
+        }
+        try checkOwner()
+        let snapshot = try await read(request.goalID)
+        try checkOwner()
+        try journal.recordAuthenticatedCurrentReadback(snapshot,
+            requestID: request.requestID, ownerID: owner, authenticatedOwnerID: owner)
+        return try intent().state
+    }
+}
+
 // MARK: - #80: Dormant insert-only goal and authoritative readback contract
 //
 // This is an unconnected contract, NOT a network operation. The live app
@@ -3149,6 +3205,34 @@ final class SupabaseService {
     // flag. Neither method exists in the production app build. A later signed
     // client + audited server migration MUST approve any activation.
     #if PIPO_ISSUE80_STAGING
+    /// Staging only. No production caller, no local plan or history mutation.
+    /// The caller must supply the reviewed owner-bound immutable V2 request.
+    func issue80StageOnlyReconcilePlanBudget(
+        _ request: SavingPlanBudgetV2Request,
+        journal: SavingPlanBudgetV2IntentJournal
+    ) async throws -> PendingSavingPlanBudgetV2Intent.State {
+        try await SavingPlanBudgetV2Submission.reconcile(
+            request: request, journal: journal,
+            currentOwner: { self.client.auth.currentUser?.id },
+            apply: { try await self.issue80ApplyBudget($0) },
+            read: { try await self.issue80ReadBudget($0) }
+        )
+    }
+
+    private nonisolated func issue80ApplyBudget(
+        _ request: SavingPlanBudgetV2Request
+    ) async throws -> SavingPlanBudgetV2WireResponse {
+        try await client.rpc("pipo_apply_plan_budget_v2", params: request)
+            .execute().value
+    }
+
+    private nonisolated func issue80ReadBudget(
+        _ goalID: UUID
+    ) async throws -> SavingPlanBudgetV2CloudSnapshot {
+        try await client.rpc("pipo_read_plan_budget_v2", params: ["p_goal_id": goalID.uuidString])
+            .execute().value
+    }
+
     /// First attempt is persisted BEFORE the authenticated INSERT. If the
     /// request was previously attempted, this method refuses a second INSERT.
     /// Ambiguous insert errors always reconcile by authoritative SELECT.

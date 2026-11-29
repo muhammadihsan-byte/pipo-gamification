@@ -204,7 +204,11 @@ class BudgetCASV2JournalChecks(unittest.TestCase):
         self.assertIn("PipoPendingBudgetCASV2", content)
         self.assertIn(".completeFileProtectionUnlessOpen", content)
         self.assertIn("SavingPlanBudgetV2SnapshotVerifier", content)
-        self.assertNotIn('client.rpc("pipo_apply_plan_budget_v2"', content)
+        staging = content.split("#if PIPO_ISSUE80_STAGING", 1)[1].split("#endif", 1)[0]
+        self.assertIn('client.rpc("pipo_apply_plan_budget_v2"', staging)
+        self.assertEqual(content.count('client.rpc("pipo_apply_plan_budget_v2"'), 1)
+        self.assertIn("SavingPlanBudgetV2Submission.reconcile", staging)
+        self.assertNotIn("PIPO_ISSUE80_STAGING", (APP_SOURCE.parents[3] / "Pipo.xcodeproj/project.pbxproj").read_text())
 
     def test_compiles_and_runs_real_swift_persistence_and_recovery(self):
         swiftc = shutil.which("swiftc")

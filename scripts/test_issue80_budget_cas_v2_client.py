@@ -193,7 +193,9 @@ class BudgetCASV2Checks(unittest.TestCase):
         self.assertIn('case budgetImportConfirmed = "p_budget_import_confirmed"', segment)
         self.assertNotIn('case expectedOwnerID = "p_user_id"', segment)
         self.assertNotIn('case currencyCode = "p_currency_code"', segment)
-        self.assertNotIn('client.rpc("pipo_apply_plan_budget_v2"', s)
+        staging = s.split("#if PIPO_ISSUE80_STAGING", 1)[1].split("#endif", 1)[0]
+        self.assertIn('client.rpc("pipo_apply_plan_budget_v2"', staging)
+        self.assertEqual(s.count('client.rpc("pipo_apply_plan_budget_v2"'), 1)
 
     def test_compiled_production_swift_request_and_receipt(self):
         swiftc = shutil.which("swiftc")
