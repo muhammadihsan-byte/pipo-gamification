@@ -61,11 +61,11 @@ import Foundation
         let owner = UUID(), other = UUID(), goal = UUID()
         func plan(_ rhythm: SavingRhythm = .monthly, _ enabled: Bool = true,
                   _ active: Bool = true, _ authenticated: UUID? = owner,
-                  _ now: Date = date(2027,2,28,8), _ last: Date? = nil) -> PipoReminderPlan? {
+                  _ now: Date? = nil, _ last: Date? = nil) -> PipoReminderPlan? {
             PipoReminderPlan.next(ownerID:owner,authenticatedOwnerID:authenticated,goalID:goal,
                active:active,optedIn:enabled,rhythm:rhythm,targetMinor:100,
                startDate:date(2027,2,1),targetDate:date(2027,4,30),preferredDay:31,
-               hour:9,minute:0,lastSavingDate:last,now:now,calendar:cal)
+               hour:9,minute:0,lastSavingDate:last,now:now ?? date(2027,2,28,8),calendar:cal)
         }
         let first = plan()!
         precondition(first.fireDate == date(2027,2,28,9))
