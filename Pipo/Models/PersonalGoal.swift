@@ -343,6 +343,105 @@ struct MoneyOutCorrectionPreview: Equatable {
 }
 
 
+// MARK: - Budget V2 isolated local persistence candidate
+// Compiled for native unit testing; no production view calls this adapter.
+// No model schema changes. A dedicated context limits the write set to
+// plan fields + owned breakdown rows, never saving history or profile XP.
+@MainActor
+enum SavingPlanBudgetV2LocalCommit {
+    static func projection(_ goal: PersonalGoal, ownerID: UUID) throws -> SavingPlanBudgetV2LocalProjection {
+        guard goal.ownerUserID == ownerID, !goal.isGroupGoal, goal.groupDetails == nil,
+              let target = goal.exactTargetMinor, target > 0
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        let code = goal.effectiveCurrencyCode
+        let items = try goal.subItems.map { item -> SavingPlanBudgetV2Item in
+            guard item.goal?.id == goal.id,
+                  let minor = item.amountMinorUnits ?? PipoGoalCurrency.legacyMinor(item.amount, code: code)
+            else { throw SavingPlanBudgetV2JournalError.localNotReady }
+            return try SavingPlanBudgetV2Item(id: item.id, title: item.title, minorUnits: minor,
+                                              currencyCode: code, isCompleted: item.isCompleted)
+        }
+        return try .init(ownerID: ownerID, goalID: goal.id, currencyCode: code,
+            targetMinor: target, targetDate: ISO8601DateFormatter().string(from: goal.targetDate),
+            rhythm: goal.rhythm.rawValue, preferredDay: goal.preferredSavingDay,
+            overrideMinor: goal.plannedContributionOverride.map(Int64.init), items: items)
+    }
+
+    static func commitVerified(request: SavingPlanBudgetV2Request,
+                               cloud: SavingPlanBudgetV2CloudSnapshot,
+                               ownerID: UUID, currentOwner: () -> UUID?,
+                               container: ModelContainer, journal: SavingPlanBudgetV2IntentJournal) throws {
+        guard currentOwner() == ownerID, request.expectedOwnerID == ownerID
+        else { throw SavingPlanBudgetV2JournalError.accountChanged }
+        // Verifies fresh authenticated readback again at the local boundary.
+        guard SavingPlanBudgetV2SnapshotVerifier.matchesCurrent(cloud, request: request,
+                                                                authenticatedOwnerID: ownerID),
+              let intent = try journal.all(for: ownerID).first(where: { $0.requestID == request.requestID }),
+              try intent.checkedRequest(for: ownerID) == request,
+              let baseline = intent.localBaseline,
+              intent.state == .verified || intent.state == .reconciled
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        let desired = try SavingPlanBudgetV2LocalProjection.desired(request)
+        let writer = ModelContext(container)
+        writer.autosaveEnabled = false
+        func ownedGoal(_ context: ModelContext) throws -> PersonalGoal {
+            let matches = try context.fetch(FetchDescriptor<PersonalGoal>()).filter { $0.id == request.goalID }
+            guard matches.count == 1, let goal = matches.first,
+                  goal.ownerUserID == ownerID, !goal.isGroupGoal, goal.groupDetails == nil
+            else { throw SavingPlanBudgetV2JournalError.localNotReady }
+            return goal
+        }
+        let goal = try ownedGoal(writer)
+        let local = try projection(goal, ownerID: ownerID)
+        if local != desired {
+            guard intent.state == .verified, local == baseline,
+                  let rhythm = SavingRhythm(rawValue: desired.rhythm),
+                  let date = ISO8601DateFormatter().date(from: desired.targetDate)
+            else { throw SavingPlanBudgetV2JournalError.localNotReady }
+
+            // Reject any foreign/orphan row with a desired budget UUID.
+            let ids = Set(desired.items.map(\.id))
+            let allItems = try writer.fetch(FetchDescriptor<SubItem>())
+            let matching = allItems.filter { ids.contains($0.id) }
+            guard Set(matching.map(\.id)).count == matching.count,
+                  matching.allSatisfy({ $0.goal?.id == goal.id && $0.goal?.ownerUserID == ownerID })
+            else { throw SavingPlanBudgetV2JournalError.localNotReady }
+            let existing = Dictionary(uniqueKeysWithValues: goal.subItems.map { ($0.id, $0) })
+            var next: [SubItem] = []
+            for item in desired.items {
+                guard let minor = PipoGoalCurrency.minorUnits(item.amount, code: desired.currencyCode)
+                else { throw SavingPlanBudgetV2JournalError.localNotReady }
+                let amount = NSDecimalNumber(decimal: item.amount).doubleValue
+                let row = existing[item.id] ?? SubItem(id: item.id, title: item.title,
+                    amount: amount, amountMinorUnits: minor, isCompleted: item.isCompleted)
+                row.title = item.title
+                row.amount = amount
+                row.amountMinorUnits = minor
+                row.isCompleted = item.isCompleted
+                if existing[item.id] == nil { writer.insert(row) }
+                next.append(row)
+            }
+            for item in goal.subItems where !ids.contains(item.id) { writer.delete(item) }
+            goal.subItems = next
+            goal.targetMinorUnits = desired.targetMinor
+            goal.targetAmount = NSDecimalNumber(decimal: request.targetAmount).doubleValue
+            goal.targetDate = date
+            goal.rhythm = rhythm
+            goal.preferredSavingDay = desired.preferredDay
+            goal.plannedContributionOverride = desired.overrideMinor.flatMap { Int(exactly: $0) }
+            guard currentOwner() == ownerID, try projection(goal, ownerID: ownerID) == desired
+            else { writer.rollback(); throw SavingPlanBudgetV2JournalError.localNotReady }
+            do { try writer.save() } catch { writer.rollback(); throw error }
+        }
+        // If the process stopped after saving but before journaling, exact
+        // persisted fields allow a read-only retry without a second mutation.
+        let reread = try projection(ownedGoal(ModelContext(container)), ownerID: ownerID)
+        guard currentOwner() == ownerID, reread == desired
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        try journal.recordLocalCommit(reread, requestID: request.requestID, ownerID: ownerID)
+    }
+}
+
 // MARK: - #80 staging-only SwiftData reconciliation commit + pending cleanup
 //
 // Intentionally not compiled in production: this build flag is not defined.

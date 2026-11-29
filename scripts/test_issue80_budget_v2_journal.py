@@ -190,6 +190,38 @@ rejects(.idempotencyConflict) {
         makeRequest(secondID, secondGoal, day: 4), ownerID: owner)
 }
 
+// A verified remote receipt cannot finalize a missing local baseline.
+rejects(.localNotReady) {
+    try afterRestart.recordLocalCommit(
+        try SavingPlanBudgetV2LocalProjection.desired(request),
+        requestID: requestID, ownerID: owner)
+}
+let thirdGoal = UUID(), thirdID = UUID()
+let third = try makeRequest(thirdID, thirdGoal)
+let baseline = try SavingPlanBudgetV2LocalProjection.desired(third)
+try afterRestart.recordLocalBaseline(baseline, request: third, ownerID: owner)
+require(try afterRestart.all(for: owner).first(where: { $0.requestID == thirdID })?.localBaseline == baseline,
+        "Reviewed baseline must survive disk persistence")
+rejects(.localNotReady) {
+    try afterRestart.recordLocalCommit(baseline, requestID: thirdID, ownerID: owner)
+}
+try afterRestart.recordVerifiedResponse(
+    try receipt(["request_id":thirdID.uuidString,"goal_id":thirdGoal.uuidString]),
+    requestID: thirdID, ownerID: owner, authenticatedOwnerID: owner)
+try afterRestart.recordAuthenticatedCurrentReadback(
+    try snapshot(["goal_id":thirdGoal.uuidString]), requestID: thirdID,
+    ownerID: owner, authenticatedOwnerID: owner)
+rejects(.localNotReady) {
+    try afterRestart.recordLocalCommit(
+        try SavingPlanBudgetV2LocalProjection.desired(request),
+        requestID: thirdID, ownerID: owner)
+}
+try afterRestart.recordLocalCommit(baseline, requestID: thirdID, ownerID: owner)
+require(try afterRestart.all(for: owner).first(where: { $0.requestID == thirdID })?.state == .reconciled,
+        "Terminal local proof must be retained")
+require(try afterRestart.pending(for: owner).allSatisfy { $0.requestID != thirdID },
+        "Reconciled intent must not block a new plan edit")
+_ = try afterRestart.stage(makeRequest(UUID(), thirdGoal), ownerID: owner)
 // Simulate tampered on-disk JSON: fail closed for ALL pending entries.
 let path = directory.appendingPathComponent(owner.uuidString.lowercased() + ".json")
 try Data("not JSON".utf8).write(to: path, options: [.atomic])

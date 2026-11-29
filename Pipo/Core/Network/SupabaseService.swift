@@ -798,7 +798,77 @@ enum SavingPlanBudgetV2JournalError: Error, Equatable {
     case invalidTransition
     case unverifiedReadback
     case userDecisionRequired
+    case localNotReady
 }
+
+/// Canonical local plan fields only; never includes contributions, XP,
+/// photos, lifecycle, account preferences or other unrelated metadata.
+/// Sorted UUIDs avoid relying on SwiftData relationship iteration order.
+struct SavingPlanBudgetV2LocalProjection: Codable, Equatable, Sendable {
+    let ownerID: UUID
+    let goalID: UUID
+    let currencyCode: String
+    let targetMinor: Int64
+    let targetDate: String
+    let rhythm: String
+    let preferredDay: Int?
+    let overrideMinor: Int64?
+    let items: [SavingPlanBudgetV2Item]
+
+    init(ownerID: UUID, goalID: UUID, currencyCode: String, targetMinor: Int64,
+         targetDate: String, rhythm: String, preferredDay: Int?,
+         overrideMinor: Int64?, items: [SavingPlanBudgetV2Item]) throws {
+        self.ownerID = ownerID
+        self.goalID = goalID
+        self.currencyCode = currencyCode
+        self.targetMinor = targetMinor
+        self.targetDate = targetDate
+        self.rhythm = rhythm
+        self.preferredDay = preferredDay
+        self.overrideMinor = overrideMinor
+        self.items = items.sorted { $0.id.uuidString < $1.id.uuidString }
+        try validate()
+    }
+
+    func validate() throws {
+        guard currencyCode == currencyCode.uppercased(), PipoGoalCurrency.isSupported(currencyCode),
+              targetMinor > 0,
+              PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(targetMinor, code: currencyCode),
+                                           code: currencyCode) == targetMinor,
+              ISO8601DateFormatter().date(from: targetDate) != nil,
+              ["daily","weekly","biWeekly","monthly","flexible"].contains(rhythm),
+              preferredDay == nil || (1...31).contains(preferredDay!),
+              items.count <= 64,
+              Set(items.map(\.id)).count == items.count,
+              items == items.sorted(by: { $0.id.uuidString < $1.id.uuidString }),
+              items.allSatisfy({ item in
+                  !item.title.isEmpty && item.title.count <= 80
+                    && item.title == item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    && PipoGoalCurrency.minorUnits(item.amount, code: currencyCode) != nil
+              })
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        if let overrideMinor {
+            guard overrideMinor > 0,
+                  PipoGoalCurrency.minorUnits(PipoGoalCurrency.decimal(overrideMinor, code: currencyCode),
+                                               code: currencyCode) == overrideMinor
+            else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        }
+    }
+
+    static func desired(_ request: SavingPlanBudgetV2Request) throws -> Self {
+        guard let target = PipoGoalCurrency.minorUnits(request.targetAmount, code: request.currencyCode)
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        let future = request.plannedContributionOverride.flatMap {
+            PipoGoalCurrency.minorUnits($0, code: request.currencyCode)
+        }
+        return try .init(ownerID: request.expectedOwnerID, goalID: request.goalID,
+            currencyCode: request.currencyCode, targetMinor: target, targetDate: request.targetDate,
+            rhythm: request.rhythm, preferredDay: request.preferredSavingDay,
+            overrideMinor: future, items: request.items)
+    }
+}
+
+
 
 struct SavingPlanBudgetV2CloudSnapshot: Decodable, Sendable {
     let status: String
@@ -871,6 +941,7 @@ struct PendingSavingPlanBudgetV2Intent: Codable, Equatable, Sendable {
         case staged          // Original request retained across timeout/relaunch
         case acknowledged    // Receipt checked; still need FRESH cloud read
         case verified        // Cloud read checked; local SwiftData NOT merged
+        case reconciled      // Exact local plan persisted and freshly verified
         case conflicted      // Must obtain explicit decision on stale edit
         case discarded       // Durable terminal UUID tombstone after decision
     }
@@ -890,6 +961,7 @@ struct PendingSavingPlanBudgetV2Intent: Codable, Equatable, Sendable {
     let createdAt: Date
     var state: State
     var responseRevision: Int64?
+    var localBaseline: SavingPlanBudgetV2LocalProjection?
 
     init(request: SavingPlanBudgetV2Request, ownerID: UUID,
          createdAt: Date = .now) throws {
@@ -954,12 +1026,18 @@ struct PendingSavingPlanBudgetV2Intent: Codable, Equatable, Sendable {
                   reconstructed.items == budget,
                   reconstructed.budgetImportConfirmed == budgetImportConfirmed
             else { throw SavingPlanBudgetV2JournalError.invalidJournal }
+            if let localBaseline {
+                try localBaseline.validate()
+                guard localBaseline.ownerID == ownerID, localBaseline.goalID == goalID,
+                      localBaseline.currencyCode == currencyCode
+                else { throw SavingPlanBudgetV2JournalError.invalidJournal }
+            }
             switch state {
             case .staged:
                 guard responseRevision == nil else {
                     throw SavingPlanBudgetV2JournalError.invalidJournal
                 }
-            case .acknowledged, .verified:
+            case .acknowledged, .verified, .reconciled:
                 guard responseRevision == expectedRevision + 1 else {
                     throw SavingPlanBudgetV2JournalError.invalidJournal
                 }
@@ -1021,7 +1099,7 @@ final class SavingPlanBudgetV2IntentJournal {
             guard ids.insert(entry.requestID).inserted else {
                 throw SavingPlanBudgetV2JournalError.invalidJournal
             }
-            if entry.state != .discarded {
+            if entry.state != .discarded && entry.state != .reconciled {
                 guard activeGoals.insert(entry.goalID).inserted else {
                     throw SavingPlanBudgetV2JournalError.invalidJournal
                 }
@@ -1032,7 +1110,7 @@ final class SavingPlanBudgetV2IntentJournal {
     }
 
     func pending(for ownerID: UUID) throws -> [PendingSavingPlanBudgetV2Intent] {
-        try all(for: ownerID).filter { $0.state != .discarded }
+        try all(for: ownerID).filter { $0.state != .discarded && $0.state != .reconciled }
     }
 
     /// Staging must precede network I/O; an exact retry keeps the UUID and
@@ -1051,7 +1129,7 @@ final class SavingPlanBudgetV2IntentJournal {
             return previous
         }
         guard !entries.contains(where: {
-            $0.goalID == request.goalID && $0.state != .discarded
+            $0.goalID == request.goalID && $0.state != .discarded && $0.state != .reconciled
         }) else { throw SavingPlanBudgetV2JournalError.goalAlreadyPending }
         guard entries.count < maximumEntries else {
             throw SavingPlanBudgetV2JournalError.tooManyIntents
@@ -1062,6 +1140,45 @@ final class SavingPlanBudgetV2IntentJournal {
         entries.append(pending)
         try persist(entries, for: ownerID)
         return pending
+    }
+
+    /// Capture the reviewed local baseline BEFORE network delivery. Never
+    /// replace it after a receipt, conflict or relaunch.
+    func recordLocalBaseline(_ baseline: SavingPlanBudgetV2LocalProjection,
+                             request: SavingPlanBudgetV2Request, ownerID: UUID) throws {
+        try baseline.validate()
+        guard baseline.ownerID == ownerID, baseline.goalID == request.goalID,
+              baseline.currencyCode == request.currencyCode,
+              request.expectedOwnerID == ownerID
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        _ = try stage(request, ownerID: ownerID)
+        var entries = try all(for: ownerID)
+        guard let i = entries.firstIndex(where: { $0.requestID == request.requestID })
+        else { throw SavingPlanBudgetV2JournalError.unknownIntent }
+        if let existing = entries[i].localBaseline {
+            guard existing == baseline else { throw SavingPlanBudgetV2JournalError.localNotReady }
+            return
+        }
+        guard entries[i].state == .staged else { throw SavingPlanBudgetV2JournalError.invalidTransition }
+        entries[i].localBaseline = baseline
+        try persist(entries, for: ownerID)
+    }
+
+    /// The caller reads the persisted model through a fresh context; the
+    /// journal validates the entire expected local projection and retains
+    /// the terminal UUID tombstone. Never mark a mismatched save complete.
+    func recordLocalCommit(_ local: SavingPlanBudgetV2LocalProjection,
+                           requestID: UUID, ownerID: UUID) throws {
+        var entries = try all(for: ownerID)
+        guard let i = entries.firstIndex(where: { $0.requestID == requestID })
+        else { throw SavingPlanBudgetV2JournalError.unknownIntent }
+        guard entries[i].state == .verified || entries[i].state == .reconciled,
+              entries[i].localBaseline != nil,
+              local == (try SavingPlanBudgetV2LocalProjection.desired(entries[i].checkedRequest(for: ownerID)))
+        else { throw SavingPlanBudgetV2JournalError.localNotReady }
+        if entries[i].state == .reconciled { return }
+        entries[i].state = .reconciled
+        try persist(entries, for: ownerID)
     }
 
     /// Caller must validate Auth before AND after the awaited RPC, and pass
@@ -1198,6 +1315,8 @@ enum SavingPlanBudgetV2Submission {
         switch entry.state {
         case .discarded:
             throw SavingPlanBudgetV2JournalError.invalidTransition
+        case .reconciled:
+            return .reconciled // Terminal UUID; never resend.
         case .conflicted:
             return .conflicted
         case .staged:
@@ -3450,6 +3569,20 @@ final class SupabaseService {
             apply: { try await self.issue80ApplyBudget($0) },
             read: { try await self.issue80ReadBudget($0) }
         )
+    }
+
+    /// Staging: fresh authenticated read before local commit. Never
+    /// auto-apply a stale draft if the on-device plan has changed.
+    func stageOnlyCommitVerifiedBudget(_ request: SavingPlanBudgetV2Request,
+        journal: SavingPlanBudgetV2IntentJournal, container: ModelContainer) async throws {
+        let owner = request.expectedOwnerID
+        guard client.auth.currentUser?.id == owner else { throw SavingPlanBudgetV2JournalError.accountChanged }
+        let snapshot = try await issue80ReadBudget(request.goalID)
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == owner else { throw SavingPlanBudgetV2JournalError.accountChanged }
+        try SavingPlanBudgetV2LocalCommit.commitVerified(request: request, cloud: snapshot,
+            ownerID: owner, currentOwner: { self.client.auth.currentUser?.id },
+            container: container, journal: journal)
     }
 
     private nonisolated func issue80ApplyBudget(

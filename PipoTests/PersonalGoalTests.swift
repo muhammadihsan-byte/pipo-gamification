@@ -7,6 +7,84 @@ import XCTest
 
 final class PersonalGoalTests: XCTestCase {
 
+    @MainActor
+    func testFeatureCompleteBudgetCommitPreservesSavingHistoryAndRejectsLocalConflict() throws {
+        let schema = Schema([PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let writer = ModelContext(container)
+        writer.autosaveEnabled = false
+        let owner = UUID(), gid = UUID(), itemID = UUID(), requestID = UUID()
+        let date = Date(timeIntervalSince1970: 1_810_000_000)
+        let goal = PersonalGoal(id: gid, title: "Camera", category: .gadget,
+            targetAmount: 100, currentAmount: 25, currencyCode: "USD",
+            targetMinorUnits: 10_000, recordedMinorUnits: 2_500, targetDate: date,
+            rhythm: .weekly, preferredSavingDay: 2, ownerUserID: owner)
+        writer.insert(goal)
+        let originalItem = SubItem(id: itemID, title: "Camera", amount: 100,
+                                  amountMinorUnits: 10_000, isCompleted: true, goal: goal)
+        writer.insert(originalItem)
+        goal.subItems = [originalItem]
+        let contribution = SavingTransaction(goalId: gid, amount: 25, amountMinorUnits: 2_500,
+            currencyCode: "USD", xpEarned: 7, userID: owner)
+        writer.insert(contribution)
+        try writer.save()
+        let baseline = try SavingPlanBudgetV2LocalCommit.projection(goal, ownerID: owner)
+        let item = try SavingPlanBudgetV2Item(id: itemID, title: "Camera", minorUnits: 12_000,
+            currencyCode: "USD", isCompleted: true)
+        let request = try SavingPlanBudgetV2Request(requestID: requestID, goalID: gid,
+            expectedRevision: 0, ownerID: owner, currencyCode: "USD", targetMinorUnits: 12_000,
+            targetDate: date, rhythm: "monthly", preferredSavingDay: 15,
+            plannedContributionMinorUnits: nil, items: [item],
+            cloudBudgetNeedsReview: true, userReviewedBudget: true)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let journal = SavingPlanBudgetV2IntentJournal(directory: folder)
+        try journal.recordLocalBaseline(baseline, request: request, ownerID: owner)
+        let receipt = try JSONDecoder().decode(SavingPlanBudgetV2WireResponse.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "status":"applied","request_id":requestID.uuidString,"goal_id":gid.uuidString,
+                "accepted_revision":1,"currency_code":"USD","budget_snapshot_state":"synced",
+                "target_amount":120,"target_date":request.targetDate,"rhythm":"monthly",
+                "preferred_saving_day":15,"items":[["id":itemID.uuidString,"title":"Camera","amount":120,"is_completed":true]]
+            ]))
+        try journal.recordVerifiedResponse(receipt, requestID: requestID, ownerID: owner, authenticatedOwnerID: owner)
+        let cloud = try JSONDecoder().decode(SavingPlanBudgetV2CloudSnapshot.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "status":"snapshot","goal_id":gid.uuidString,"plan_revision":1,
+                "currency_code":"USD","budget_snapshot_state":"synced","target_amount":120,
+                "target_date":request.targetDate,"rhythm":"monthly","preferred_saving_day":15,
+                "items":[["id":itemID.uuidString,"title":"Camera","amount":120,"is_completed":true]]
+            ]))
+        try journal.recordAuthenticatedCurrentReadback(cloud, requestID: requestID,
+            ownerID: owner, authenticatedOwnerID: owner)
+        // A newer on-device edit must not be overwritten.
+        goal.preferredSavingDay = 3
+        try writer.save()
+        XCTAssertThrowsError(try SavingPlanBudgetV2LocalCommit.commitVerified(request: request,
+            cloud: cloud, ownerID: owner, currentOwner: { owner }, container: container, journal: journal))
+        XCTAssertEqual(try journal.all(for: owner).first?.state, .verified)
+        goal.preferredSavingDay = 2
+        try writer.save()
+        try SavingPlanBudgetV2LocalCommit.commitVerified(request: request, cloud: cloud,
+            ownerID: owner, currentOwner: { owner }, container: container, journal: journal)
+        let read = ModelContext(container)
+        let persisted = try XCTUnwrap(read.fetch(FetchDescriptor<PersonalGoal>()).first)
+        XCTAssertEqual(persisted.exactTargetMinor, 12_000)
+        XCTAssertEqual(persisted.exactRecordedMinor, 2_500)
+        XCTAssertEqual(persisted.rhythm, .monthly)
+        XCTAssertEqual(persisted.subItems.first?.id, itemID)
+        XCTAssertEqual(persisted.subItems.first?.isCompleted, true)
+        let savings = try read.fetch(FetchDescriptor<SavingTransaction>())
+        XCTAssertEqual(savings.count, 1)
+        XCTAssertEqual(savings.first?.xpEarned, 7)
+        XCTAssertEqual(savings.first?.amountMinorUnits, 2_500)
+        XCTAssertEqual(try journal.all(for: owner).first?.state, .reconciled)
+        XCTAssertTrue(try journal.pending(for: owner).isEmpty)
+        try SavingPlanBudgetV2LocalCommit.commitVerified(request: request, cloud: cloud,
+            ownerID: owner, currentOwner: { owner }, container: container, journal: journal)
+    }
+
+
     #if PIPO_ISSUE80_BRIDGE
     /// Native signed-bridge candidate recovery: this verifies iOS journal
     /// persistence without issuing a Supabase request or rewriting SwiftData.
