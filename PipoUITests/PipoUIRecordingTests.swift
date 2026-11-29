@@ -1090,6 +1090,22 @@ final class PipoUIRecordingTests: XCTestCase {
                       "Cancel must preserve the user's Profile")
     }
 
+    // The full UI suite may run on a shared simulator. Synthetic account
+    // settings must render without prompting for real OS permissions.
+    func testFeatureCompleteReminderSettingsSyntheticGuard() {
+        app.launchArguments = ["-pipo-account-qa"]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Your first saving goal"].waitForExistence(timeout: 25))
+        tapButton("pipo.dashboard.tab.profile")
+        let toggle = app.switches["pipo.profile.reminderToggle"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 15))
+        bringIntoView(toggle)
+        XCTAssertFalse(toggle.isEnabled, "Synthetic QA must not request OS notification permission")
+        XCTAssertFalse(app.datePickers["pipo.profile.reminderTime"].exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        attachOnboardingScreen("Reminder settings — synthetic safe state")
+    }
+
     private func launchOnboarding() {
         app.launchArguments = ["-pipo-onboarding-qa"]
         app.launch()

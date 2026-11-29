@@ -36,6 +36,7 @@ for name in testIssue80PersistedFirstGoalReconcilesWithoutChangingSavingOrXP \
   testFeatureCompleteBudgetCommitPreservesSavingHistoryAndRejectsLocalConflict \
   testFeatureCompleteContributionRestoreRetainsPendingLocalEventsAndIsIdempotent \
   testFeatureCompleteExactCurrencyRestorePreservesCentsAndXP \
+  testGroupCreatorSlotReusedOnlyWhenArchivedOrComplete \
   testFeatureCompleteAdjustmentCommitPreservesOriginalHistoryAndRejectsStaleCloud; do
   if ! grep -q "$name" validation/feature-unit.log; then
     printf 'Missing required native test: %s\n' "$name" >> validation/feature-missing-tests.txt

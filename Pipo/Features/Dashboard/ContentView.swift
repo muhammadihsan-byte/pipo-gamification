@@ -1837,6 +1837,7 @@ struct DashboardView: View {
     }
     .environment(AuthStateManager())
     .environment(NavigationManager())
+    .environment(SubscriptionManager())
     .modelContainer(
         for: [PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self],
         inMemory: true
