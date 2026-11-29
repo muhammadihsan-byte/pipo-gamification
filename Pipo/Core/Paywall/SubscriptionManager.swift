@@ -122,3 +122,26 @@ final class PipoEntitlementV2Session {
         return activeCount < (isGroup ? 1 : 2)
     }
 }
+
+// Product contract #87. USD is reference pricing only: purchase UI must
+// display StoreKit's localized displayPrice and never this reference value.
+// No product IDs are inferred and no StoreKit transaction is enabled.
+enum PipoPaywallBenefit: String, CaseIterable, Sendable {
+    case personalExtraSlot
+    case groupExtraSlot
+    case personalLifetimePro
+
+    var referenceUSDCents: Int {
+        switch self {
+        case .personalExtraSlot: 399
+        case .groupExtraSlot: 699
+        case .personalLifetimePro: 2499
+        }
+    }
+
+    static func availableBenefits(isGroup: Bool, lifetimeOwned: Bool) -> [Self] {
+        if isGroup { return [.groupExtraSlot] }
+        if lifetimeOwned { return [] }
+        return [.personalExtraSlot, .personalLifetimePro]
+    }
+}

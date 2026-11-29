@@ -180,6 +180,49 @@ struct PipoReminderPlan: Equatable {
     }
 }
 
+// MARK: - Notification reconciliation plan (no system permission or delivery)
+struct PipoReminderReconciliation: Equatable {
+    let cancel: [String]
+    let schedule: [PipoReminderPlan]
+
+    /// Only touch Pipo-owned reminder identifiers. A logout, account change,
+    /// permission denial or opt-out must remove stale reminders, not silently
+    /// retain the previous account's goals. Limit the candidate queue to 32
+    /// earliest events; this is a product safety cap, not an OS limit claim.
+    static func prepare(owner: UUID?, optedIn: Bool, permissionGranted: Bool,
+                        desired: [PipoReminderPlan], existing: [PipoReminderPlan],
+                        now: Date) -> Self {
+        func parsedOwner(_ id: String) -> UUID? {
+            let parts = id.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 4, parts[0] == "pipo", parts[1] == "reminder",
+                  let owner = UUID(uuidString: String(parts[2])),
+                  UUID(uuidString: String(parts[3])) != nil
+            else { return nil }
+            return owner
+        }
+        let managed = existing.filter { parsedOwner($0.identifier) != nil }
+        let allowed: [PipoReminderPlan]
+        if let owner, optedIn, permissionGranted {
+            let candidates = desired.filter {
+                parsedOwner($0.identifier) == owner && $0.fireDate > now
+                    && $0.fireDate.timeIntervalSince1970.isFinite
+            }.sorted {
+                if $0.fireDate == $1.fireDate { return $0.identifier < $1.identifier }
+                return $0.fireDate < $1.fireDate
+            }
+            var seen = Set<String>()
+            allowed = Array(candidates.filter { seen.insert($0.identifier).inserted }.prefix(32))
+        } else { allowed = [] }
+        let wanted = Dictionary(uniqueKeysWithValues: allowed.map { ($0.identifier, $0) })
+        let unchanged = Set(managed.compactMap { row -> String? in
+            wanted[row.identifier] == row ? row.identifier : nil
+        })
+        let cancel = Set(managed.map(\.identifier)).subtracting(unchanged).sorted()
+        let schedule = allowed.filter { !unchanged.contains($0.identifier) }
+        return .init(cancel: cancel, schedule: schedule)
+    }
+}
+
 enum PersonalPlanFormatting {
     static let dateStyle = Date.FormatStyle.dateTime
         .day().month(.wide).year()

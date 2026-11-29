@@ -111,6 +111,29 @@ import Foundation
         precondition(plan(.monthly,true,true,other) == nil)
         precondition(plan(.monthly,true,true,nil) == nil)
         precondition(plan(.monthly,true,true,owner,date(2027,5,1)) == nil)
+        let now = date(2027,2,28,8)
+        let staleForeign = PipoReminderPlan(identifier:"pipo.reminder.\(other.uuidString.lowercased()).\(goal.uuidString.lowercased())",fireDate:first.fireDate)
+        let unrelated = PipoReminderPlan(identifier:"unrelated.notification",fireDate:first.fireDate)
+        let unchanged = PipoReminderReconciliation.prepare(owner:owner,optedIn:true,permissionGranted:true,
+            desired:[first,staleForeign],existing:[first,staleForeign,unrelated],now:now)
+        precondition(unchanged.cancel == [staleForeign.identifier] && unchanged.schedule.isEmpty)
+        let changed = PipoReminderPlan(identifier:first.identifier,fireDate:date(2027,3,31,9))
+        let replacement = PipoReminderReconciliation.prepare(owner:owner,optedIn:true,permissionGranted:true,
+            desired:[changed],existing:[first],now:now)
+        precondition(replacement.cancel == [first.identifier] && replacement.schedule == [changed])
+        for denied in [
+            PipoReminderReconciliation.prepare(owner:nil,optedIn:true,permissionGranted:true,desired:[first],existing:[first,unrelated],now:now),
+            PipoReminderReconciliation.prepare(owner:owner,optedIn:false,permissionGranted:true,desired:[first],existing:[first,unrelated],now:now),
+            PipoReminderReconciliation.prepare(owner:owner,optedIn:true,permissionGranted:false,desired:[first],existing:[first,unrelated],now:now)
+        ] {
+            precondition(denied.cancel == [first.identifier] && denied.schedule.isEmpty)
+        }
+        precondition(PipoPaywallBenefit.availableBenefits(isGroup:true,lifetimeOwned:true) == [.groupExtraSlot])
+        precondition(PipoPaywallBenefit.availableBenefits(isGroup:false,lifetimeOwned:false) == [.personalExtraSlot,.personalLifetimePro])
+        precondition(PipoPaywallBenefit.availableBenefits(isGroup:false,lifetimeOwned:true).isEmpty)
+        precondition(PipoPaywallBenefit.personalLifetimePro.referenceUSDCents == 2499)
+        precondition(PipoPaywallBenefit.personalExtraSlot.referenceUSDCents == 399)
+        precondition(PipoPaywallBenefit.groupExtraSlot.referenceUSDCents == 699)
         print("PASS: capacity and opt-in reminder dates")
     }
 }
