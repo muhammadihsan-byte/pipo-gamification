@@ -1,8 +1,6 @@
 import Foundation
 import Supabase
-#if PIPO_ISSUE80_STAGING
 import SwiftData
-#endif
 
 /// Social providers are intentionally not offered until Apple token
 /// revocation, credentials and real-device provider QA are all complete.
