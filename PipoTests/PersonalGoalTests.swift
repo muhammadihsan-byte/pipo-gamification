@@ -8,6 +8,43 @@ import XCTest
 final class PersonalGoalTests: XCTestCase {
 
     @MainActor
+    func testFeatureCompleteAdjustmentCommitPreservesOriginalHistoryAndRejectsStaleCloud() throws {
+        let schema = Schema([PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let ctx = ModelContext(container)
+        let owner = UUID(), gid = UUID(), sid = UUID(), outID = UUID(), fixID = UUID()
+        let date = "2026-11-20T00:00:00Z"
+        let time = ISO8601DateFormatter().date(from: date)!
+        let goal = PersonalGoal(id: gid, title: "Trip", category: .trip, targetAmount: 1000,
+            currentAmount: 100, currencyCode: "IDR", targetMinorUnits: 1000,
+            recordedMinorUnits: 100, targetDate: time, ownerUserID: owner)
+        ctx.insert(goal)
+        ctx.insert(SavingTransaction(id: sid, goalId: gid, amount: 100, amountMinorUnits: 100,
+            currencyCode: "IDR", xpEarned: 7, date: time, userID: owner))
+        try ctx.save()
+        let contribution = SavingLedgerCloudContribution(id: sid, goalID: gid, userID: owner, amount: 100, xpEarned: 7, date: date)
+        let out = SavingLedgerCloudAdjustment(id: outID, goalID: gid, userID: owner, kind: "money_out",
+            amount: 40, correctsEventID: nil, createdAt: date)
+        let fix = SavingLedgerCloudAdjustment(id: fixID, goalID: gid, userID: owner, kind: "correction",
+            amount: 10, correctsEventID: outID, createdAt: date, correctedAmount: 30)
+        let cloud = SavingLedgerCloudSnapshotEnvelope(goalID: gid, userID: owner, contributions: [contribution], adjustments: [out,fix])
+        let result = try SavingAdjustmentLocalCommit.commit(cloud: cloud, goalID: gid, ownerID: owner,
+            currentOwner: { owner }, approved: true, container: container)
+        XCTAssertEqual(result.netRecorded, 70)
+        XCTAssertEqual(result.earnedXP, 7)
+        XCTAssertEqual(try SavingAdjustmentLocalCommit.commit(cloud: cloud, goalID: gid, ownerID: owner,
+            currentOwner: { owner }, approved: true, container: container), result)
+        let stale = SavingLedgerCloudSnapshotEnvelope(goalID: gid, userID: owner, contributions: [contribution], adjustments: [out])
+        XCTAssertThrowsError(try SavingAdjustmentLocalCommit.commit(cloud: stale, goalID: gid, ownerID: owner,
+            currentOwner: { owner }, approved: true, container: container))
+        let read = ModelContext(container)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<PersonalGoal>()).first?.exactRecordedMinor, 70)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<SavingTransaction>()).count, 1)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<SavingTransaction>()).first?.xpEarned, 7)
+    }
+
+
+    @MainActor
     func testFeatureCompleteContributionRestoreRetainsPendingLocalEventsAndIsIdempotent() throws {
         let schema = Schema([PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self])
         let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])

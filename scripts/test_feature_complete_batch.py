@@ -195,6 +195,19 @@ enum Timeout: Error { case expected }
         catch SavingCloudRestoreDiffError.unsupportedCurrency {}
         do { _ = try SavingCloudRestoreDiff.prepare(goalID:g,ownerID:b,currency:"IDR",local:[],cloud:cloud); fatalError("Foreign cloud accepted") }
         catch SavingCloudRecoveryError.invalidServerEntry {}
+        let correctionID = UUID()
+        let correction = try SavingMoneyOutCorrectionRequest(requestID:correctionID,goalID:g,originalID:rid,correctedAmount:10,note:" taxi ")
+        let correctionRow = SavingLedgerCloudAdjustment(id:correctionID,goalID:g,userID:a,kind:"correction",amount:10,correctsEventID:rid,createdAt:date,correctedAmount:10,note:"taxi")
+        try correction.verify(correctionRow,ownerID:a)
+        do { try correction.verify(correctionRow,ownerID:b); fatalError("Foreign correction accepted") }
+        catch SavingMoneyOutRequestError.mismatchedServerReceipt {}
+        let payload = try JSONSerialization.jsonObject(with:JSONEncoder().encode(correction.rpc)) as! [String:Any]
+        precondition(Set(payload.keys) == Set(["p_id","p_original_id","p_corrected_amount","p_note"]))
+        let adjusted = SavingLedgerCloudSnapshotEnvelope(goalID:g,userID:a,contributions:[saved],adjustments:[out,correctionRow])
+        let next = try SavingAdjustmentRestorePlan.verifiedEvents(goalID:g,ownerID:a,previous:[out],cloud:adjusted)
+        precondition(next.count == 2)
+        do { _ = try SavingAdjustmentRestorePlan.verifiedEvents(goalID:g,ownerID:a,previous:next,cloud:cloud); fatalError("Stale snapshot accepted") }
+        catch SavingCloudRestoreDiffError.conflictingEvent {}
         print("PASS: money-out receipt retention and non-destructive restore diff")
     }
 }

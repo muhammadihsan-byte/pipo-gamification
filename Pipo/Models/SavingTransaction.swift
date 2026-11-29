@@ -42,7 +42,7 @@ enum SavingAdjustmentKind: String, Codable, Sendable {
     case correction
 }
 
-struct SavingAdjustmentEvent: Equatable, Sendable {
+struct SavingAdjustmentEvent: Codable, Equatable, Sendable {
     let id: UUID
     let goalID: UUID
     let userID: UUID

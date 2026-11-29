@@ -324,7 +324,7 @@ struct SavingLedgerCloudContribution: Decodable, Sendable {
     }
 }
 
-struct SavingLedgerCloudAdjustment: Decodable, Sendable {
+struct SavingLedgerCloudAdjustment: Codable, Equatable, Sendable {
     let id: UUID
     let goalID: UUID
     let userID: UUID
@@ -332,6 +332,8 @@ struct SavingLedgerCloudAdjustment: Decodable, Sendable {
     let amount: Double
     let correctsEventID: UUID?
     let createdAt: String
+    var correctedAmount: Double? = nil
+    var note: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, kind, amount
@@ -339,6 +341,8 @@ struct SavingLedgerCloudAdjustment: Decodable, Sendable {
         case userID = "user_id"
         case correctsEventID = "corrects_event_id"
         case createdAt = "created_at"
+        case correctedAmount = "corrected_amount"
+        case note
     }
 }
 
@@ -2971,6 +2975,86 @@ enum SavingCloudRestoreDiff {
     }
 }
 
+/// A correction is a new immutable server event, not a modification of the
+/// original contribution or XP. Only whole IDR is supported by this candidate.
+struct SavingMoneyOutCorrectionRequest: Codable, Equatable, Sendable {
+    let requestID: UUID
+    let goalID: UUID
+    let originalID: UUID
+    let correctedAmount: Int
+    let note: String?
+    init(requestID: UUID, goalID: UUID, originalID: UUID, correctedAmount: Int, note: String?) throws {
+        guard requestID != originalID, correctedAmount > 0,
+              correctedAmount <= SavingsAmountSafety.maxExactWholeIDR
+        else { throw SavingMoneyOutRequestError.invalidAmount }
+        let clean = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (clean?.count ?? 0) <= 240 else { throw SavingMoneyOutRequestError.invalidNote }
+        self.requestID = requestID; self.goalID = goalID; self.originalID = originalID
+        self.correctedAmount = correctedAmount; self.note = clean?.isEmpty == true ? nil : clean
+    }
+    struct RPC: Encodable, Sendable {
+        let p_id: UUID
+        let p_original_id: UUID
+        let p_corrected_amount: Int
+        let p_note: String?
+        enum CodingKeys: String, CodingKey { case p_id, p_original_id, p_corrected_amount, p_note }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(p_id, forKey: .p_id)
+            try c.encode(p_original_id, forKey: .p_original_id)
+            try c.encode(p_corrected_amount, forKey: .p_corrected_amount)
+            try c.encode(p_note, forKey: .p_note)
+        }
+    }
+    var rpc: RPC { .init(p_id: requestID, p_original_id: originalID, p_corrected_amount: correctedAmount, p_note: note) }
+    func verify(_ row: SavingLedgerCloudAdjustment, ownerID: UUID) throws {
+        guard row.id == requestID, row.goalID == goalID, row.userID == ownerID,
+              row.kind == "correction", row.correctsEventID == originalID,
+              row.correctedAmount.flatMap({ Int(exactly: $0) }) == correctedAmount,
+              row.note == note, let delta = Int(exactly: row.amount), delta != 0,
+              delta >= -SavingsAmountSafety.maxExactWholeIDR, delta <= SavingsAmountSafety.maxExactWholeIDR
+        else { throw SavingMoneyOutRequestError.mismatchedServerReceipt }
+        _ = try SavingCloudLedgerReconciler.decodeTimestamp(row.createdAt)
+    }
+}
+
+/// Append-only remote history projection. No stale snapshot may remove or
+/// alter a previously persisted adjustment, even when its net total matches.
+enum SavingAdjustmentRestorePlan {
+    static func verifiedEvents(goalID: UUID, ownerID: UUID,
+                               previous: [SavingLedgerCloudAdjustment],
+                               cloud: SavingLedgerCloudSnapshotEnvelope) throws -> [SavingLedgerCloudAdjustment] {
+        guard cloud.goalID == goalID, cloud.userID == ownerID else {
+            throw SavingCloudRecoveryError.invalidServerEntry
+        }
+        _ = try SavingCloudLedgerReconciler.reconstruct(goalID: goalID, ownerID: ownerID,
+            contributions: cloud.contributions, adjustments: cloud.adjustments)
+        guard previous.count <= 10_000, Set(previous.map(\.id)).count == previous.count
+        else { throw SavingCloudRestoreDiffError.invalidLocalEntry }
+        let byID = Dictionary(uniqueKeysWithValues: cloud.adjustments.map { ($0.id, $0) })
+        for old in previous {
+            guard old.goalID == goalID, old.userID == ownerID, byID[old.id] == old
+            else { throw SavingCloudRestoreDiffError.conflictingEvent }
+        }
+        return cloud.adjustments
+    }
+
+    static func events(_ rows: [SavingLedgerCloudAdjustment], goalID: UUID,
+                       ownerID: UUID) throws -> [SavingAdjustmentEvent] {
+        guard rows.count <= 10_000 else { throw SavingCloudRecoveryError.tooManyEntries }
+        return try rows.map { row in
+            guard row.goalID == goalID, row.userID == ownerID,
+                  let kind = SavingAdjustmentKind(rawValue: row.kind),
+                  let amount = Int(exactly: row.amount), amount != 0,
+                  amount >= -SavingsAmountSafety.maxExactWholeIDR, amount <= SavingsAmountSafety.maxExactWholeIDR
+            else { throw SavingCloudRecoveryError.invalidServerEntry }
+            return SavingAdjustmentEvent(id: row.id, goalID: goalID, userID: ownerID, kind: kind,
+                amount: amount, correctsEventID: row.correctsEventID,
+                date: try SavingCloudLedgerReconciler.decodeTimestamp(row.createdAt))
+        }
+    }
+}
+
 struct GroupGoalProgressUpdate: Codable, Equatable, Sendable {
     let goalID: UUID
     let userID: UUID
@@ -3562,6 +3646,18 @@ final class SupabaseService {
         }
         return try SavingCloudRestoreDiff.prepare(goalID: goalID, ownerID: ownerID,
             currency: currency, local: local, cloud: cloud)
+    }
+
+    /// Staging only: approved adjustment persistence after fresh owner read.
+    func stageOnlyCommitAdjustments(goalID: UUID, ownerID: UUID, approved: Bool,
+                                    container: ModelContainer) async throws -> SavingLedgerSnapshot {
+        guard approved else { throw SavingCloudRestoreDiffError.userReviewRequired }
+        guard client.auth.currentUser?.id == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        let cloud = try await fetchAtomicSavingLedgerSnapshot(goalID: goalID)
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        return try SavingAdjustmentLocalCommit.commit(cloud: cloud, goalID: goalID, ownerID: ownerID,
+            currentOwner: { self.client.auth.currentUser?.id }, approved: approved, container: container)
     }
 
     /// Staging only: restore verified contribution history for an existing
