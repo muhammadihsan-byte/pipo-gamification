@@ -1,0 +1,22 @@
+# Pipo V1 Feature Complete — integration register
+
+Owner authorized batch development, offline QA, no Mac runner until all feature work is ready, and one final merge approval. Live preview is out of scope. Base main ff418e5; branch starts from PR #111 exact head 91bcb1c8. Incorporates 14 new files from stacked #90/#91 (review-only billing schema + Apple verifier), no deployment. Do not merge constituent PRs independently.
+
+## Integrated
+- #92/#94 already merged: dormant CAS, budget journal, immutable history, signed-bridge proofs. Reuse, not activate.
+- #102/#103/#104/#108/#109 already merged: UI, auth and accessibility.
+- #111 motion candidate included; native proof pending.
+- #90/#91 billing source and isolated QA included; checkout disabled, catalog empty.
+- Free personal capacity 2, group 1, overflow guard and tests. Lifetime Pro and separate purchases remain unwired.
+- Personal Saving test updated to approved rhythm heading and explicit monthly selection.
+- Single-build native QA harness: build-for-testing once, unit/UI test-without-building on same bundle, privacy manifest check, MP4 and xcresult. Draft updates skip macOS. Do not mark Ready until safe scope complete.
+
+## Remaining acceptance
+1. Core (#16/#29/#42/#80): wire staged receipt/readback, conflict UX, correction/reversal, verified restore and offline isolation. No live SQL or enabled Save/Money Out before production approval and compatible signed client.
+2. Group (#17): invitations, creator/member permissions, atomic contribution/capacity, deletion and leave policy, offline sync. Local flow does not establish actual membership; joiners free. Currency and ownership transfer require product review.
+3. Monetization (#28/#87): verified snapshot wiring, product IDs/types, refund/reclaim policy, paywall and restore. No paid activation.
+4. Retention (#19/#22/#73/#78): opt-in reminders, permissions, timezone, widget privacy, completion loop. No notification authorization without UX approval.
+5. Release (#8/#23/#24/#33/#86/#88): signed email/reset/deletion, analytics/privacy, design handoff, physical accessibility, TestFlight/App Store require separate Apple gates.
+
+## Guard
+Offline CI and disposable databases only. No production writes, secrets, real customers, App Store Connect, deployment or macOS during development. Keep master PR draft. No final merge until exact-head evidence and owner approval. A native failure may require a second build; skipped QA is not evidence.

@@ -89,6 +89,9 @@ jobs:
       - name: Protect safe-area layout against footer and milestone clipping (Linux)
         run: python3 -m unittest -v scripts/test_offline_layout_collision_guard.py
 
+      - name: Validate feature-complete QA harness and free tier contract (offline)
+        run: python3 -m unittest -v scripts/test_feature_complete_batch.py
+
       - name: Compile isolated QA scripts (syntax only)
         run: |
           python3 -m py_compile \
