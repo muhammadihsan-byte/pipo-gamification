@@ -51,6 +51,41 @@ struct PersonalSavingSchedule: Equatable {
         amount = targetAmount / count + (targetAmount.isMultiple(of: count) ? 0 : 1)
     }
 
+    /// Canonical date used by Widget and future opt-in reminder planning.
+    func nextDate(asOf now: Date, rhythm: SavingRhythm, startDate: Date,
+                  preferredDay: Int?, calendar: Calendar = .current) -> Date? {
+        let today = calendar.startOfDay(for: now)
+        let first = calendar.startOfDay(for: firstDate)
+        if first >= today { return first }
+
+        let next: Date?
+        switch rhythm {
+        case .daily, .weekly, .biWeekly:
+            let step = rhythm == .daily ? 1 : (rhythm == .weekly ? 7 : 14)
+            let passedDays = calendar.dateComponents([.day], from: first, to: today).day ?? 0
+            let periodsAhead = (passedDays + step - 1) / step
+            next = calendar.date(byAdding: .day, value: periodsAhead * step, to: first)
+        case .monthly:
+            guard let firstMonth = calendar.dateInterval(of: .month, for: first)?.start,
+                  let todayMonth = calendar.dateInterval(of: .month, for: today)?.start
+            else { return nil }
+            let elapsed = max(0, calendar.dateComponents([.month], from: firstMonth, to: todayMonth).month ?? 0)
+            let preferred = preferredDay ?? calendar.component(.day, from: startDate)
+            func candidate(inMonth offset: Int) -> Date? {
+                guard let month = calendar.date(byAdding: .month, value: offset, to: firstMonth),
+                      let days = calendar.range(of: .day, in: .month, for: month)
+                else { return nil }
+                return calendar.date(byAdding: .day, value: min(preferred, days.count) - 1, to: month)
+            }
+            let thisMonth = candidate(inMonth: elapsed)
+            next = (thisMonth ?? first) >= today ? thisMonth : candidate(inMonth: elapsed + 1)
+        case .flexible:
+            return nil
+        }
+        guard let next, next <= lastDate else { return nil }
+        return next
+    }
+
     private static func monthlyDates(
         from start: Date,
         to end: Date,
@@ -100,6 +135,48 @@ struct PersonalSavingSchedule: Equatable {
     private static func date(inMonth month: Date, day: Int, calendar: Calendar) -> Date? {
         guard let days = calendar.range(of: .day, in: .month, for: month) else { return nil }
         return calendar.date(byAdding: .day, value: min(day, days.count) - 1, to: month)
+    }
+}
+
+// MARK: - Opt-in reminder planning foundation (no system notification side effects)
+struct PipoReminderPlan: Equatable {
+    let identifier: String
+    let fireDate: Date
+
+    /// No request for notification permission, no sensitive goal title or
+    /// amount in the identifier. The caller must have explicit opt-in and
+    /// the current authenticated account. Flexible plans are never pressured.
+    static func next(ownerID: UUID, authenticatedOwnerID: UUID?, goalID: UUID,
+                     active: Bool, optedIn: Bool, rhythm: SavingRhythm,
+                     targetMinor: Int, startDate: Date, targetDate: Date,
+                     preferredDay: Int?, hour: Int, minute: Int,
+                     lastSavingDate: Date?, now: Date,
+                     calendar: Calendar = .current) -> PipoReminderPlan? {
+        guard optedIn, active, authenticatedOwnerID == ownerID,
+              rhythm != .flexible, (0...23).contains(hour), (0...59).contains(minute),
+              let schedule = PersonalSavingSchedule(targetAmount: targetMinor, startDate: startDate,
+                  targetDate: targetDate, rhythm: rhythm, preferredDay: preferredDay, calendar: calendar)
+        else { return nil }
+        var searchDate = now
+        // At most two iterations: current due day may be already recorded or
+        // its selected local time may have passed. Never move a schedule
+        // anchor because of an extra early contribution.
+        for _ in 0..<2 {
+            guard let due = schedule.nextDate(asOf: searchDate, rhythm: rhythm,
+                  startDate: startDate, preferredDay: preferredDay, calendar: calendar)
+            else { return nil }
+            let alreadySaved = lastSavingDate.map { calendar.isDate($0, inSameDayAs: due) } ?? false
+            if !alreadySaved, let fire = calendar.date(bySettingHour: hour, minute: minute,
+                    second: 0, of: due, matchingPolicy: .nextTime,
+                    repeatedTimePolicy: .first, direction: .forward),
+               calendar.isDate(fire, inSameDayAs: due), fire > now {
+                return .init(identifier: "pipo.reminder." + ownerID.uuidString.lowercased()
+                    + "." + goalID.uuidString.lowercased(), fireDate: fire)
+            }
+            guard let nextDay = calendar.date(byAdding: .day, value: 1, to: due) else { return nil }
+            searchDate = nextDay
+        }
+        return nil
     }
 }
 

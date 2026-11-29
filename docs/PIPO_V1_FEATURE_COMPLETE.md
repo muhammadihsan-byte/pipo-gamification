@@ -28,3 +28,6 @@ Group local JWT test now shares the disposable Pay V2 Auth stack; it checks API-
 
 ## Core saving staging adapter
 Budget V2 now has a staged async submission coordinator and a compile-flag-gated RPC adapter for apply plus fresh readback. Exact UUID is persisted before the call, acknowledged requests are read-only on recovery, conflict is explicit, and account identity/cancellation is checked before and after awaits. This intentionally does NOT mutate SwiftData or enable final Save. Existing test gates now assert that RPCs exist only inside the undefined staging compilation flag, not in normal production.
+
+## Reminder foundation
+Moved the existing widget due-date calculation into the shared Foundation schedule (same cadence rules). Added pure, account-bound opt-in reminder planning with selected local time, monthly short-month handling, past-date/same-day-save suppression, no Flexible reminders, stable request IDs. It does not request OS permission or schedule notifications. UI/preferences, cancellation/reconciliation and group reminders remain pending approved design. Swift/Linux executable tests exercise real capacity and date planning, plus async CAS recovery under timeout/account switch.

@@ -240,5 +240,98 @@ class BudgetCASV2JournalChecks(unittest.TestCase):
             self.assertIn("PASS: Budget V2 journal durable", run.stdout)
 
 
+    def test_async_submission_retries_only_when_receipt_missing(self):
+        swiftc = shutil.which("swiftc")
+        self.assertIsNotNone(swiftc, "Swift compiler required for offline gate")
+        source = APP_SOURCE.read_text()
+        only = source.split(BEGIN, 1)[1].split(END, 1)[0]
+        harness = r'''
+import Foundation
+
+enum Simulated: Error { case timeout }
+@main struct Runner {
+    @MainActor static func main() async throws {
+        let owner = UUID(), other = UUID(), goal = UUID(), rid = UUID()
+        let request = try SavingPlanBudgetV2Request(
+            requestID: rid, goalID: goal, expectedRevision: 0, ownerID: owner,
+            currencyCode: "IDR", targetMinorUnits: 100,
+            targetDate: Date(timeIntervalSince1970: 1800000000),
+            rhythm: "daily", preferredSavingDay: nil,
+            plannedContributionMinorUnits: nil, items: [],
+            cloudBudgetNeedsReview: false, userReviewedBudget: false)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let journal = SavingPlanBudgetV2IntentJournal(directory: folder)
+        let base: [String:Any] = [
+            "status":"applied", "request_id":rid.uuidString, "goal_id":goal.uuidString,
+            "accepted_revision":1, "currency_code":"IDR", "budget_snapshot_state":"synced",
+            "target_amount":100, "target_date":request.targetDate, "rhythm":"daily", "items":[]
+        ]
+        let receipt = try JSONDecoder().decode(SavingPlanBudgetV2WireResponse.self,
+            from: JSONSerialization.data(withJSONObject:base))
+        var snapshot = base
+        snapshot["status"] = "snapshot"
+        snapshot["plan_revision"] = 1
+        let readback = try JSONDecoder().decode(SavingPlanBudgetV2CloudSnapshot.self,
+            from: JSONSerialization.data(withJSONObject:snapshot))
+        var current: UUID? = owner
+        var writes = 0, reads = 0
+        func submit(_ writeFails: Bool = false, _ readFails: Bool = false,
+                    _ changeAccount: Bool = false) async throws -> PendingSavingPlanBudgetV2Intent.State {
+            try await SavingPlanBudgetV2Submission.reconcile(request:request,journal:journal,
+                currentOwner:{current}, apply:{payload in
+                    precondition(payload == request)
+                    precondition(try! journal.all(for: owner).first?.state == .staged)
+                    writes += 1
+                    if writeFails { throw Simulated.timeout }
+                    if changeAccount { current = other }
+                    return receipt
+                },read:{id in
+                    precondition(id == goal)
+                    reads += 1
+                    if readFails { throw Simulated.timeout }
+                    return readback
+                })
+        }
+        do { _ = try await submit(true); fatalError("Timeout accepted") }
+        catch Simulated.timeout {}
+        precondition(writes == 1 && reads == 0)
+        precondition(try! journal.all(for:owner).first?.state == .staged)
+        do { _ = try await submit(false,false,true); fatalError("Account switch accepted") }
+        catch SavingPlanBudgetV2JournalError.accountChanged {}
+        precondition(writes == 2 && reads == 0)
+        precondition(try! journal.all(for:owner).first?.state == .staged)
+        current = owner
+        do { _ = try await submit(false,true); fatalError("Read timeout accepted") }
+        catch Simulated.timeout {}
+        precondition(writes == 3 && reads == 1)
+        precondition(try! journal.all(for:owner).first?.state == .acknowledged)
+        let done = try await submit()
+        precondition(done == .verified && writes == 3 && reads == 2)
+        let repeated = try await submit()
+        precondition(repeated == .verified && writes == 3 && reads == 3)
+        current = other
+        do { _ = try await submit(); fatalError("Foreign owner accepted") }
+        catch SavingPlanBudgetV2JournalError.accountChanged {}
+        precondition(writes == 3 && reads == 3)
+        print("PASS: durable async CAS receipt and read-only recovery")
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "Contract.swift").write_text(FIXTURE + "\n" + only)
+            (root / "Runner.swift").write_text(harness)
+            binary = root / "submission"
+            compiled = subprocess.run(
+                [swiftc, "-swift-version", "5", "-parse-as-library", "-o", str(binary),
+                 str(root / "Contract.swift"), str(root / "Runner.swift")],
+                capture_output=True, text=True, timeout=90)
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS: durable async CAS", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

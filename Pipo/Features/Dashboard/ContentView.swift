@@ -1804,35 +1804,7 @@ enum DashboardSchedule {
               )
         else { return nil }
 
-        let today = calendar.startOfDay(for: now)
-        let first = calendar.startOfDay(for: schedule.firstDate)
-        if first >= today { return first }
-
-        let next: Date?
-        switch goal.rhythm {
-        case .daily, .weekly, .biWeekly:
-            let step = goal.rhythm == .daily ? 1 : (goal.rhythm == .weekly ? 7 : 14)
-            let passedDays = calendar.dateComponents([.day], from: first, to: today).day ?? 0
-            let periodsAhead = (passedDays + step - 1) / step
-            next = calendar.date(byAdding: .day, value: periodsAhead * step, to: first)
-        case .monthly:
-            guard let firstMonth = calendar.dateInterval(of: .month, for: first)?.start,
-                  let todayMonth = calendar.dateInterval(of: .month, for: today)?.start
-            else { return nil }
-            let elapsed = max(0, calendar.dateComponents([.month], from: firstMonth, to: todayMonth).month ?? 0)
-            let preferred = goal.preferredSavingDay ?? calendar.component(.day, from: goal.startDate)
-            func candidate(inMonth offset: Int) -> Date? {
-                guard let month = calendar.date(byAdding: .month, value: offset, to: firstMonth),
-                      let days = calendar.range(of: .day, in: .month, for: month)
-                else { return nil }
-                return calendar.date(byAdding: .day, value: min(preferred, days.count) - 1, to: month)
-            }
-            let thisMonth = candidate(inMonth: elapsed)
-            next = (thisMonth ?? first) >= today ? thisMonth : candidate(inMonth: elapsed + 1)
-        case .flexible:
-            return nil
-        }
-        guard let next, next <= schedule.lastDate else { return nil }
-        return next
+        return schedule.nextDate(asOf: now, rhythm: goal.rhythm, startDate: goal.startDate,
+                                 preferredDay: goal.preferredSavingDay, calendar: calendar)
     }
 }
