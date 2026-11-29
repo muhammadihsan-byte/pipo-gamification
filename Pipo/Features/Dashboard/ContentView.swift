@@ -37,6 +37,7 @@ struct DashboardView: View {
     @Environment(AuthStateManager.self) private var authStateManager
     @Environment(NavigationManager.self) private var navigationManager
     @Environment(SubscriptionManager.self) private var subscriptionManager
+    @Environment(\.scenePhase) private var scenePhase
     @Query(sort: \PersonalGoal.createdAt, order: .reverse)
     private var goals: [PersonalGoal]
     @Query(sort: \SavingTransaction.date, order: .reverse)
@@ -189,6 +190,13 @@ struct DashboardView: View {
             if navigationManager.consumeAchievementsRequest() {
                 showingAchievements = true
             }
+        }
+        .onChange(of: makeWidgetSnapshot()) { _, snapshot in
+            guard let snapshot, snapshot.ownerUserID == authStateManager.userID else { return }
+            publishWidgetSnapshot(snapshot)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { updateWidgetSnapshot() }
         }
         .onChange(of: navigationManager.isMilestonePresented) { _, isPresented in
             if !isPresented && navigationManager.consumeAchievementsRequest() {
@@ -1727,8 +1735,8 @@ struct DashboardView: View {
         isShowingSaveConfirmation = true
     }
 
-    private func updateWidgetSnapshot(latestTransaction: SavingTransaction? = nil) {
-        guard let userID = authStateManager.userID else { return }
+    private func makeWidgetSnapshot(latestTransaction: SavingTransaction? = nil) -> WidgetSnapshot? {
+        guard let userID = authStateManager.userID else { return nil }
         let profile = currentProfile
         let goal = (focusGoal?.isGroupGoal == false ? focusGoal : nil)
             ?? activeGoals.first(where: { !$0.isGroupGoal })
@@ -1745,7 +1753,7 @@ struct DashboardView: View {
         } ?? []
         let lastSavingDate = widgetHistory.map(\.date).max()
 
-        let snapshot = WidgetSnapshot(
+        return WidgetSnapshot(
             streakDays: goal.map {
                 SavingConsistency.consecutivePeriods(
                     dates: widgetHistory.map(\.date),
@@ -1773,11 +1781,20 @@ struct DashboardView: View {
             recordedCount: widgetHistory.count
         )
 
+    }
+
+    private func updateWidgetSnapshot(latestTransaction: SavingTransaction? = nil) {
+        guard let snapshot = makeWidgetSnapshot(latestTransaction: latestTransaction) else { return }
+        publishWidgetSnapshot(snapshot)
+    }
+
+    private func publishWidgetSnapshot(_ snapshot: WidgetSnapshot) {
+        guard let owner = snapshot.ownerUserID, authStateManager.userID == owner else { return }
         do {
-            try WidgetSharedData.activate(userID: userID)
+            try WidgetSharedData.activate(userID: owner)
             try WidgetSharedData.save(snapshot)
         } catch {
-            saveErrorMessage = "The saving was recorded, but the widget could not update: \(error.localizedDescription)"
+            saveErrorMessage = "The widget could not update: \(error.localizedDescription)"
         }
         WidgetCenter.shared.reloadAllTimelines()
     }

@@ -4,6 +4,7 @@ import SwiftUI
 import WidgetKit
 import UserNotifications
 import UIKit
+import Combine
 
 @MainActor
 struct RootView: View {
@@ -14,6 +15,7 @@ struct RootView: View {
     @State private var supabaseService: SupabaseService?
     @State private var reminderRevision = 0
     @State private var reminderMessage = ""
+    @State private var reminderPermissionError = ""
     @State private var reminderPermissionPending = false
     @State private var reminderDriver = PipoLocalReminderDriver()
     @State private var choosingPlan = false
@@ -213,6 +215,8 @@ struct RootView: View {
             // BEFORE exposing the new account's dashboard.
             navigationManager.resetAccountContext()
             if !isDeletingAccount { noticeMessage = nil }
+            reminderMessage = ""
+            reminderPermissionError = ""
             // Entitlements from account A must not remain usable by account B
             // while B's StoreKit profile restoration is pending.
             subscriptionManager.updateEntitlements(
@@ -442,6 +446,7 @@ struct RootView: View {
     private func setReminderEnabled(_ enabled: Bool) {
         guard let owner = reminderOwner, !remindersAreSyntheticQA, !reminderPermissionPending else { return }
         let old = reminderPreference
+        reminderPermissionError = ""
         if !enabled {
             PipoReminderPreferenceStore.save(.init(enabled: false, hour: old.hour, minute: old.minute), for: owner)
             reminderRevision &+= 1
@@ -455,11 +460,11 @@ struct RootView: View {
                 let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
                 guard reminderOwner == owner else { return }
                 PipoReminderPreferenceStore.save(.init(enabled: granted, hour: old.hour, minute: old.minute), for: owner)
-                reminderMessage = granted ? "" : "Allow notifications in iOS Settings, then try again."
+                reminderPermissionError = granted ? "" : "Allow notifications in iOS Settings, then try again."
                 reminderRevision &+= 1
             } catch {
                 guard reminderOwner == owner else { return }
-                reminderMessage = "Couldn't enable reminders. Please try again."
+                reminderPermissionError = "Couldn't enable reminders. Please try again."
             }
         }
     }
@@ -520,7 +525,7 @@ struct RootView: View {
             },
             onSignOut: signOutCurrentAccount,
             reminderPreference: reminderPreference,
-            reminderMessage: reminderMessage,
+            reminderMessage: reminderPermissionError.isEmpty ? reminderMessage : reminderPermissionError,
             reminderPermissionPending: reminderPermissionPending,
             remindersAvailable: !remindersAreSyntheticQA,
             onReminderToggle: setReminderEnabled,

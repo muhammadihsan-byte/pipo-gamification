@@ -63,6 +63,7 @@ struct PipoWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: PipoWidgetProvider()) { entry in
             PipoWidgetView(entry: entry)
+                .privacySensitive()
                 .widgetURL(entry.logDepositURL)
         }
         .configurationDisplayName("Pipo")
@@ -187,7 +188,7 @@ private struct PipoWidgetView: View {
 
     private var nextDepositText: String {
         guard let date = entry.snapshot.nextDepositDate else {
-            return "Flexible schedule"
+            return entry.snapshot.consistencyUnit == nil ? "Flexible schedule" : "No upcoming scheduled save"
         }
         return "Next: \(date.formatted(date: .abbreviated, time: .omitted))"
     }

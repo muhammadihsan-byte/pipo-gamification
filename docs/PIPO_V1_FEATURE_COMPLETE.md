@@ -77,3 +77,5 @@ Profile now has a functional opt-in toggle and local-time picker. Only the expli
 
 ## Functional local group capacity
 Group creation counts active/paused local group plans, releases capacity for archived/completed plans and rejects resuming an archived group when creator capacity is full. This is a conservative local implementation of #87, not production group membership or server entitlement rollout. Personal archived capacity remains unchanged pending distinct policy. Native UI QA pending.
+
+Widget snapshots now reconcile automatically when the visible goal/progress/history/XP changes and when Dashboard foregrounds; the widget marks sensitive content for system redaction and distinguishes an expired scheduled plan from Flexible. Explicit reminder-permission errors remain visible across refresh and clear on account changes. Native widget and OS QA pending.
