@@ -1647,7 +1647,7 @@ extension PersonalGoalTests {
             goalID: request.goalID, userID: owner,
             contributions: [], adjustments: []
         )
-        XCTAssertThrowsError(try journal.finishVerifiedReadback(
+        XCTAssertThrowsError(try journal.verifiedReadback(
             requestID: request.requestID, cloud: emptyCloud, ownerID: owner
         ))
         XCTAssertEqual(try journal.all(for: owner).count, 1)
@@ -1664,13 +1664,14 @@ extension PersonalGoalTests {
                 correctsEventID: nil, createdAt: "2026-11-20T00:10:00.000Z"
             )]
         )
-        let snapshot = try journal.finishVerifiedReadback(
+        let snapshot = try journal.verifiedReadback(
             requestID: request.requestID, cloud: snapshotCloud,
             ownerID: owner
         )
         XCTAssertEqual(snapshot.netRecorded, 50_000)
         XCTAssertEqual(snapshot.earnedXP, 300)
-        XCTAssertTrue(try journal.all(for: owner).isEmpty)
+        XCTAssertEqual(try journal.all(for: owner).first?.state, .acknowledged)
+        XCTAssertEqual(try journal.all(for: owner).count, 1)
     }
 
     @MainActor

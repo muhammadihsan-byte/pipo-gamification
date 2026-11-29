@@ -128,3 +128,87 @@ import Foundation
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("PASS: capacity and opt-in reminder", result.stdout)
+
+    def test_money_out_recovery_and_restore_diff(self):
+        import tempfile
+        import shutil
+        swiftc = shutil.which("swiftc")
+        self.assertIsNotNone(swiftc)
+        network = (ROOT / "Pipo/Core/Network/SupabaseService.swift").read_text()
+        wire = "struct SavingLedgerCloudContribution" + network.split("struct SavingLedgerCloudContribution",1)[1].split("// MARK: - #80:",1)[0]
+        contract = "enum SavingMoneyOutRequestError" + network.split("enum SavingMoneyOutRequestError",1)[1].split("struct GroupGoalProgressUpdate",1)[0]
+        # SwiftData cannot compile on Linux. Use the real model fields and
+        # initializers with only the SwiftData import and @Model removed.
+        model = (ROOT / "Pipo/Models/SavingTransaction.swift").read_text().replace("import SwiftData\n","").replace("@Model\n","")
+        harness = r'''
+import Foundation
+enum Timeout: Error { case expected }
+@main struct Runner {
+    @MainActor static func main() async throws {
+        let a = UUID(), b = UUID(), g = UUID(), rid = UUID(), sid = UUID()
+        let req = try SavingMoneyOutRPCRequest(requestID:rid,goalID:g,amount:20,note:nil,preference:"keep_date")
+        let receipt = SavingMoneyOutRPCReceipt(id:rid,goalID:g,userID:a,kind:"money_out",amount:20,preference:"keep_date",note:nil)
+        let date = "2026-11-20T00:00:00Z"
+        let saved = SavingLedgerCloudContribution(id:sid,goalID:g,userID:a,amount:100,xpEarned:5,date:date)
+        let out = SavingLedgerCloudAdjustment(id:rid,goalID:g,userID:a,kind:"money_out",amount:20,correctsEventID:nil,createdAt:date)
+        let cloud = SavingLedgerCloudSnapshotEnvelope(goalID:g,userID:a,contributions:[saved],adjustments:[out])
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:folder) }
+        let journal = MoneyOutIntentJournal(directory:folder)
+        var owner: UUID? = a
+        var writes = 0, reads = 0
+        func run(_ failRead: Bool = false) async throws -> SavingLedgerSnapshot {
+            try await MoneyOutSubmission.reconcile(request:req,ownerID:a,journal:journal,currentOwner:{owner},submit:{r in
+                precondition(r.requestID == rid)
+                precondition(try! journal.all(for:a).first?.state == .staged)
+                writes += 1
+                return receipt
+            },read:{_ in
+                reads += 1
+                if failRead { throw Timeout.expected }
+                return cloud
+            })
+        }
+        do { _ = try await run(true); fatalError("Timeout accepted") } catch Timeout.expected {}
+        precondition(writes == 1 && reads == 1)
+        precondition(try! journal.all(for:a).first?.state == .acknowledged)
+        let snap = try await run()
+        precondition(snap.netRecorded == 80 && snap.earnedXP == 5)
+        precondition(writes == 1 && reads == 2)
+        precondition(try! MoneyOutIntentJournal(directory:folder).all(for:a).count == 1)
+        owner = b
+        do { _ = try await run(); fatalError("Foreign accepted") } catch SavingCloudRecoveryError.accountChanged {}
+        precondition(writes == 1 && reads == 2)
+        let time = ISO8601DateFormatter().date(from:date)!
+        let localSame = SavingTransaction(id:sid,goalId:g,amount:100,amountMinorUnits:100,currencyCode:"IDR",xpEarned:5,date:time,userID:a)
+        let unsynced = SavingTransaction(goalId:g,amount:15,amountMinorUnits:15,currencyCode:"IDR",xpEarned:2,date:time,userID:a)
+        let diff = try SavingCloudRestoreDiff.prepare(goalID:g,ownerID:a,currency:"IDR",local:[localSame,unsynced],cloud:cloud)
+        precondition(diff.verifiedRemote.netRecorded == 80 && diff.verifiedRemote.earnedXP == 5)
+        precondition(diff.matched == [sid] && diff.localOnly == [unsynced.id] && diff.remoteOnly.isEmpty)
+        let restore = try SavingCloudRestoreDiff.prepare(goalID:g,ownerID:a,currency:"IDR",local:[],cloud:cloud)
+        precondition(restore.remoteOnly == [sid])
+        localSame.amount = 99
+        localSame.amountMinorUnits = 99
+        do { _ = try SavingCloudRestoreDiff.prepare(goalID:g,ownerID:a,currency:"IDR",local:[localSame],cloud:cloud); fatalError("Conflict accepted") }
+        catch SavingCloudRestoreDiffError.conflictingEvent {}
+        do { _ = try SavingCloudRestoreDiff.prepare(goalID:g,ownerID:a,currency:"USD",local:[],cloud:cloud); fatalError("Unsupported currency accepted") }
+        catch SavingCloudRestoreDiffError.unsupportedCurrency {}
+        do { _ = try SavingCloudRestoreDiff.prepare(goalID:g,ownerID:b,currency:"IDR",local:[],cloud:cloud); fatalError("Foreign cloud accepted") }
+        catch SavingCloudRecoveryError.invalidServerEntry {}
+        print("PASS: money-out receipt retention and non-destructive restore diff")
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            (root / "Ledger.swift").write_text("import Foundation\n" + wire + contract)
+            (root / "Model.swift").write_text(model)
+            (root / "Runner.swift").write_text(harness)
+            binary = root / "ledger"
+            result = subprocess.run([swiftc, "-swift-version", "5", "-parse-as-library", "-o", str(binary),
+                str(root / "Ledger.swift"), str(root / "Model.swift"), str(root / "Runner.swift")],
+                capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PASS: money-out receipt retention", result.stdout)

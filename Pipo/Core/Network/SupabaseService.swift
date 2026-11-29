@@ -2599,11 +2599,11 @@ final class MoneyOutIntentJournal {
         try persist(entries, ownerID: ownerID)
     }
 
-    /// Readback must include the exact server adjustment before the local
-    /// delivery intent can be discarded. The returned snapshot is still
-    /// read-only; local goal balances are NOT automatically overwritten.
+    /// Readback proves the cloud adjustment, not a local persistence commit.
+    /// Keep the acknowledged intent until a separately verified SwiftData
+    /// reconciliation is implemented. A crash must never lose the UUID.
     @discardableResult
-    func finishVerifiedReadback(
+    func verifiedReadback(
         requestID: UUID,
         cloud: SavingLedgerCloudSnapshotEnvelope,
         ownerID: UUID
@@ -2628,10 +2628,6 @@ final class MoneyOutIntentJournal {
             goalID: cloud.goalID, ownerID: ownerID,
             contributions: cloud.contributions, adjustments: cloud.adjustments
         )
-        try persist(
-            entries.filter { $0.request.requestID != requestID },
-            ownerID: ownerID
-        )
         return snapshot
     }
 
@@ -2648,10 +2644,14 @@ final class MoneyOutIntentJournal {
             at: directory, withIntermediateDirectories: true
         )
         let payload = try JSONEncoder().encode(entries)
+        #if os(iOS)
         try payload.write(
             to: fileURL(for: ownerID),
             options: [.atomic, .completeFileProtectionUnlessOpen]
         )
+        #else
+        try payload.write(to: fileURL(for: ownerID), options: [.atomic])
+        #endif
     }
 }
 
@@ -2708,7 +2708,7 @@ enum SavingCloudRecoveryError: Error, Equatable {
 enum SavingCloudLedgerReconciler {
     /// PostgreSQL timestamptz may include fractional seconds; accepting only
     /// a strict ISO8601 timestamp prevents locale-dependent recovery.
-    private static func decodeTimestamp(_ source: String) throws -> Date {
+    static func decodeTimestamp(_ source: String) throws -> Date {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let timestamp = formatter.date(from: source) { return timestamp }
@@ -2755,6 +2755,93 @@ enum SavingCloudLedgerReconciler {
             goalID: goalID, ownerID: ownerID, savings: savings,
             adjustments: events
         )
+    }
+}
+
+// MARK: - Review-only money-out recovery and cloud reconciliation
+@MainActor
+enum MoneyOutSubmission {
+    static func reconcile(
+        request: SavingMoneyOutRPCRequest, ownerID: UUID,
+        journal: MoneyOutIntentJournal, currentOwner: () -> UUID?,
+        submit: (SavingMoneyOutRPCRequest) async throws -> SavingMoneyOutRPCReceipt,
+        read: (UUID) async throws -> SavingLedgerCloudSnapshotEnvelope
+    ) async throws -> SavingLedgerSnapshot {
+        func checkOwner() throws {
+            try Task.checkCancellation()
+            guard currentOwner() == ownerID else { throw SavingCloudRecoveryError.accountChanged }
+        }
+        try checkOwner()
+        let entry = try journal.stage(request, ownerID: ownerID)
+        if entry.state == .staged {
+            let receipt = try await submit(entry.request)
+            try checkOwner()
+            try journal.acknowledge(requestID: request.requestID, receipt: receipt, ownerID: ownerID)
+        }
+        try checkOwner()
+        let snapshot = try await read(request.goalID)
+        try checkOwner()
+        // Do not delete the intent or change balances after a remote receipt.
+        return try journal.verifiedReadback(requestID: request.requestID, cloud: snapshot, ownerID: ownerID)
+    }
+}
+
+/// An explicit diff, not a write or an optimistic union of financial balances.
+/// Whole-IDR only until the adjustment ledger supports per-goal currencies.
+/// Keep pending local entries distinct from the verified remote balance.
+struct SavingCloudRestorePreview: Equatable {
+    let verifiedRemote: SavingLedgerSnapshot
+    let remoteOnly: [UUID]
+    let localOnly: [UUID]
+    let matched: [UUID]
+}
+
+enum SavingCloudRestoreDiffError: Error, Equatable {
+    case unsupportedCurrency
+    case invalidLocalEntry
+    case conflictingEvent
+}
+
+enum SavingCloudRestoreDiff {
+    static func prepare(goalID: UUID, ownerID: UUID, currency: String,
+                        local: [SavingTransaction], cloud: SavingLedgerCloudSnapshotEnvelope)
+        throws -> SavingCloudRestorePreview {
+        guard currency == "IDR" else { throw SavingCloudRestoreDiffError.unsupportedCurrency }
+        guard cloud.goalID == goalID, cloud.userID == ownerID else {
+            throw SavingCloudRecoveryError.invalidServerEntry
+        }
+        let verified = try SavingCloudLedgerReconciler.reconstruct(goalID: goalID,
+            ownerID: ownerID, contributions: cloud.contributions, adjustments: cloud.adjustments)
+        guard local.count <= 10_000 else { throw SavingCloudRecoveryError.tooManyEntries }
+        let remote = Dictionary(uniqueKeysWithValues: cloud.contributions.map { ($0.id, $0) })
+        let adjustmentIDs = Set(cloud.adjustments.map(\.id))
+        var localIDs = Set<UUID>(), matched = [UUID](), pending = [UUID]()
+        for entry in local {
+            guard entry.goalId == goalID, entry.userID == ownerID,
+                  (entry.currencyCode ?? "IDR") == "IDR",
+                  entry.date.timeIntervalSince1970.isFinite,
+                  let amount = Int(exactly: entry.amount), amount > 0,
+                  amount <= SavingsAmountSafety.maxExactWholeIDR, entry.xpEarned >= 0,
+                  entry.amountMinorUnits == nil || entry.amountMinorUnits == Int64(amount),
+                  localIDs.insert(entry.id).inserted else {
+                throw SavingCloudRestoreDiffError.invalidLocalEntry
+            }
+            if adjustmentIDs.contains(entry.id) { throw SavingCloudRestoreDiffError.conflictingEvent }
+            if let same = remote[entry.id] {
+                let date = try SavingCloudLedgerReconciler.decodeTimestamp(same.date)
+                // Existing upload payload serializes whole seconds. Compare
+                // the same canonical wire precision, not local subsecond bits.
+                let iso = ISO8601DateFormatter()
+                guard Int(exactly: same.amount) == amount, same.xpEarned == entry.xpEarned,
+                      iso.string(from: date) == iso.string(from: entry.date)
+                else { throw SavingCloudRestoreDiffError.conflictingEvent }
+                matched.append(entry.id)
+            } else { pending.append(entry.id) }
+        }
+        let order: (UUID, UUID) -> Bool = { $0.uuidString < $1.uuidString }
+        return SavingCloudRestorePreview(verifiedRemote: verified,
+            remoteOnly: remote.keys.filter { !localIDs.contains($0) }.sorted(by: order),
+            localOnly: pending.sorted(by: order), matched: matched.sorted(by: order))
     }
 }
 
@@ -3225,6 +3312,33 @@ final class SupabaseService {
 
     private nonisolated func stageOnlyFetchEntitlements() async throws -> [PipoVerifiedEntitlementSnapshot] {
         try await client.rpc("pipo_read_entitlements_v2").execute().value
+    }
+
+    /// Staging only: a verified remote money-out still needs local reconciliation.
+    func stageOnlyReconcileMoneyOut(
+        _ request: SavingMoneyOutRPCRequest, ownerID: UUID,
+        journal: MoneyOutIntentJournal
+    ) async throws -> SavingLedgerSnapshot {
+        try await MoneyOutSubmission.reconcile(request: request, ownerID: ownerID,
+            journal: journal, currentOwner: { self.client.auth.currentUser?.id },
+            submit: { try await self.submitVerifiedMoneyOut($0, authenticatedUserID: ownerID) },
+            read: { try await self.fetchAtomicSavingLedgerSnapshot(goalID: $0) })
+    }
+
+    /// Staging only: read and compare local records; never overwrite or upload.
+    func stageOnlyPreviewCloudRestore(
+        goalID: UUID, ownerID: UUID, currency: String, local: [SavingTransaction]
+    ) async throws -> SavingCloudRestorePreview {
+        guard client.auth.currentUser?.id == ownerID else {
+            throw SupabaseServiceError.notAuthenticated
+        }
+        let cloud = try await fetchAtomicSavingLedgerSnapshot(goalID: goalID)
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else {
+            throw SavingCloudRecoveryError.accountChanged
+        }
+        return try SavingCloudRestoreDiff.prepare(goalID: goalID, ownerID: ownerID,
+            currency: currency, local: local, cloud: cloud)
     }
 
     /// Staging only. No production caller, no local plan or history mutation.
