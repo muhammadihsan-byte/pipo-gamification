@@ -52,3 +52,5 @@ Adds exact correction request/receipt validation and immutable adjustment histor
 
 ## Group contribution recovery
 The staged group contribution RPC now requires an owner-bound durable delivery journal. It persists the immutable UUID/payload before submission, retains the acknowledgement, checks account identity/cancellation after awaits, and uses readback-only recovery after acknowledgement. Linux regression simulates a read failure and confirms no second write. No local group cache is mutated; invite links/discovery, lifecycle, currency, group erasure, journal cleanup and UI remain release blockers.
+
+Correction delivery now has an owner-scoped durable request/receipt journal and gated RPC adapter. It checks canonical payload and exact receipt after restart; readback retries never send a second correction. This does not enable the production confirmation button or conclude local terminal reconciliation. Linux test covers lost readback and account switch. The correction and Group journals retain receipts intentionally; bounded compaction and account-erasure cleanup must be reviewed before shipping.

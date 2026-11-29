@@ -204,6 +204,30 @@ enum Timeout: Error { case expected }
         let payload = try JSONSerialization.jsonObject(with:JSONEncoder().encode(correction.rpc)) as! [String:Any]
         precondition(Set(payload.keys) == Set(["p_id","p_original_id","p_corrected_amount","p_note"]))
         let adjusted = SavingLedgerCloudSnapshotEnvelope(goalID:g,userID:a,contributions:[saved],adjustments:[out,correctionRow])
+        let correctionJournal = MoneyOutCorrectionJournal(directory:folder.appendingPathComponent("correction"))
+        owner = a
+        var correctionWrites = 0
+        func correct(fail: Bool = false) async throws -> SavingLedgerSnapshot {
+            try await MoneyOutCorrectionDelivery.reconcile(request:correction,owner:a,journal:correctionJournal,
+                currentOwner:{owner},submit:{req in
+                    precondition(req == correction)
+                    precondition(try! correctionJournal.all(for:a).first?.receipt == nil)
+                    correctionWrites += 1
+                    return correctionRow
+                },read:{_ in
+                    if fail { throw Timeout.expected }
+                    return adjusted
+                })
+        }
+        do { _ = try await correct(fail:true); fatalError("Read timeout accepted") }
+        catch Timeout.expected {}
+        precondition(try! correctionJournal.all(for:a).first?.receipt == correctionRow)
+        let corrected = try await correct()
+        precondition(corrected.netRecorded == 90 && corrected.earnedXP == 5 && correctionWrites == 1)
+        owner = b
+        do { _ = try await correct(); fatalError("Foreign correction accepted") }
+        catch SavingCloudRecoveryError.accountChanged {}
+        precondition(correctionWrites == 1)
         let next = try SavingAdjustmentRestorePlan.verifiedEvents(goalID:g,ownerID:a,previous:[out],cloud:adjusted)
         precondition(next.count == 2)
         do { _ = try SavingAdjustmentRestorePlan.verifiedEvents(goalID:g,ownerID:a,previous:next,cloud:cloud); fatalError("Stale snapshot accepted") }

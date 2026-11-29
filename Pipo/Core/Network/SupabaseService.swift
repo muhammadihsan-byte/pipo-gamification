@@ -3018,6 +3018,104 @@ struct SavingMoneyOutCorrectionRequest: Codable, Equatable, Sendable {
     }
 }
 
+/// Retained, owner-scoped correction request/receipt. A lost response can
+/// retry only the original payload; once acknowledged, recovery is read-only.
+struct PendingMoneyOutCorrection: Codable, Equatable, Sendable {
+    let ownerID: UUID
+    let request: SavingMoneyOutCorrectionRequest
+    var receipt: SavingLedgerCloudAdjustment? = nil
+}
+
+@MainActor
+final class MoneyOutCorrectionJournal {
+    private let directory: URL
+    init(directory: URL) { self.directory = directory }
+    private func file(_ owner: UUID) -> URL {
+        directory.appendingPathComponent(owner.uuidString.lowercased() + ".json")
+    }
+    func all(for owner: UUID) throws -> [PendingMoneyOutCorrection] {
+        let url = file(owner)
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        guard let entries = try? JSONDecoder().decode([PendingMoneyOutCorrection].self, from: Data(contentsOf: url)),
+              entries.count <= 500, Set(entries.map { $0.request.requestID }).count == entries.count
+        else { throw MoneyOutJournalError.invalidJournal }
+        for entry in entries {
+            let r = entry.request
+            guard entry.ownerID == owner,
+                  let checked = try? SavingMoneyOutCorrectionRequest(requestID: r.requestID, goalID: r.goalID,
+                      originalID: r.originalID, correctedAmount: r.correctedAmount, note: r.note),
+                  checked == r else { throw MoneyOutJournalError.invalidJournal }
+            if let receipt = entry.receipt { try r.verify(receipt, ownerID: owner) }
+        }
+        return entries
+    }
+    private func persist(_ entries: [PendingMoneyOutCorrection], owner: UUID) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(entries)
+        #if os(iOS)
+        try data.write(to: file(owner), options: [.atomic, .completeFileProtectionUnlessOpen])
+        #else
+        try data.write(to: file(owner), options: [.atomic])
+        #endif
+    }
+    func stage(_ request: SavingMoneyOutCorrectionRequest, owner: UUID) throws -> PendingMoneyOutCorrection {
+        let checked = try SavingMoneyOutCorrectionRequest(requestID: request.requestID, goalID: request.goalID,
+            originalID: request.originalID, correctedAmount: request.correctedAmount, note: request.note)
+        guard checked == request else { throw MoneyOutJournalError.invalidJournal }
+        var entries = try all(for: owner)
+        if let entry = entries.first(where: { $0.request.requestID == request.requestID }) {
+            guard entry.request == request else { throw MoneyOutJournalError.idempotencyConflict }
+            return entry
+        }
+        guard entries.count < 500 else { throw MoneyOutJournalError.tooManyPendingIntents }
+        let entry = PendingMoneyOutCorrection(ownerID: owner, request: request)
+        entries.append(entry)
+        try persist(entries, owner: owner)
+        return entry
+    }
+    func acknowledge(_ request: SavingMoneyOutCorrectionRequest, receipt: SavingLedgerCloudAdjustment, owner: UUID) throws {
+        try request.verify(receipt, ownerID: owner)
+        var entries = try all(for: owner)
+        guard let i = entries.firstIndex(where: { $0.request == request }) else { throw MoneyOutJournalError.unknownIntent }
+        if let prior = entries[i].receipt {
+            guard prior == receipt else { throw MoneyOutJournalError.idempotencyConflict }
+            return
+        }
+        entries[i].receipt = receipt
+        try persist(entries, owner: owner)
+    }
+}
+
+@MainActor
+enum MoneyOutCorrectionDelivery {
+    static func reconcile(request: SavingMoneyOutCorrectionRequest, owner: UUID,
+                          journal: MoneyOutCorrectionJournal, currentOwner: () -> UUID?,
+                          submit: (SavingMoneyOutCorrectionRequest) async throws -> SavingLedgerCloudAdjustment,
+                          read: (UUID) async throws -> SavingLedgerCloudSnapshotEnvelope) async throws -> SavingLedgerSnapshot {
+        func checkOwner() throws {
+            try Task.checkCancellation()
+            guard currentOwner() == owner else { throw SavingCloudRecoveryError.accountChanged }
+        }
+        try checkOwner()
+        let entry = try journal.stage(request, owner: owner)
+        let receipt: SavingLedgerCloudAdjustment
+        if let stored = entry.receipt { receipt = stored }
+        else {
+            receipt = try await submit(entry.request)
+            try checkOwner()
+            try journal.acknowledge(request, receipt: receipt, owner: owner)
+        }
+        try checkOwner()
+        let snapshot = try await read(request.goalID)
+        try checkOwner()
+        guard snapshot.goalID == request.goalID, snapshot.userID == owner,
+              snapshot.adjustments.contains(receipt)
+        else { throw MoneyOutJournalError.unverifiedCloudReceipt }
+        return try SavingCloudLedgerReconciler.reconstruct(goalID: request.goalID, ownerID: owner,
+            contributions: snapshot.contributions, adjustments: snapshot.adjustments)
+    }
+}
+
 /// Append-only remote history projection. No stale snapshot may remove or
 /// alter a previously persisted adjustment, even when its net total matches.
 enum SavingAdjustmentRestorePlan {
@@ -3643,6 +3741,19 @@ final class SupabaseService {
         }
         return try SavingCloudRestoreDiff.prepare(goalID: goalID, ownerID: ownerID,
             currency: currency, local: local, cloud: cloud)
+    }
+
+    /// Staging only: correction delivery retains its exact UUID and receipt.
+    func stageOnlyReconcileCorrection(_ request: SavingMoneyOutCorrectionRequest, ownerID: UUID,
+                                      journal: MoneyOutCorrectionJournal) async throws -> SavingLedgerSnapshot {
+        try await MoneyOutCorrectionDelivery.reconcile(request: request, owner: ownerID,
+            journal: journal, currentOwner: { self.client.auth.currentUser?.id },
+            submit: { try await self.stageOnlyCorrectionRPC($0) },
+            read: { try await self.fetchAtomicSavingLedgerSnapshot(goalID: $0) })
+    }
+
+    private nonisolated func stageOnlyCorrectionRPC(_ request: SavingMoneyOutCorrectionRequest) async throws -> SavingLedgerCloudAdjustment {
+        try await client.rpc("correct_money_out", params: request.rpc).execute().value
     }
 
     /// Staging only: approved adjustment persistence after fresh owner read.
