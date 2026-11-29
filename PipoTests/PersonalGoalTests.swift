@@ -6,6 +6,46 @@ import XCTest
 @testable import Pipo
 
 final class PersonalGoalTests: XCTestCase {
+    @MainActor
+    func testFeatureCompleteExactCurrencyRestorePreservesCentsAndXP() throws {
+        let schema = Schema([PersonalGoal.self, SubItem.self, SavingTransaction.self, UserProfile.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let ctx = ModelContext(container)
+        let owner = UUID(), goalID = UUID(), remoteID = UUID()
+        let time = ISO8601DateFormatter().date(from: "2026-11-20T00:00:00Z")!
+        let goal = PersonalGoal(id: goalID, title: "Camera", category: .gadget, targetAmount: 1,
+            currentAmount: 0.02, currencyCode: "USD", targetMinorUnits: 100,
+            recordedMinorUnits: 2, targetDate: time.addingTimeInterval(86400), ownerUserID: owner)
+        ctx.insert(goal)
+        let pending = SavingTransaction(goalId: goalID, amount: 0.02, amountMinorUnits: 2,
+            currencyCode: "USD", xpEarned: 3, date: time, userID: owner)
+        ctx.insert(pending)
+        ctx.insert(UserProfile(userID: owner, totalXP: 3))
+        try ctx.save()
+        let snapshot = try JSONDecoder().decode(SavingExactContributionSnapshot.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "goal_id":goalID.uuidString,"user_id":owner.uuidString,"currency_code":"USD",
+                "contributions":[["id":remoteID.uuidString,"goal_id":goalID.uuidString,
+                    "user_id":owner.uuidString,"amount":0.01,"xp_earned":7,"date":"2026-11-20T00:00:00Z"]],
+                "adjustments":[]
+            ]))
+        XCTAssertThrowsError(try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: owner, currentOwner: { owner }, approved: false, container: container))
+        XCTAssertThrowsError(try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: owner, currentOwner: { UUID() }, approved: true, container: container))
+        let result = try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: owner, currentOwner: { owner }, approved: true, container: container)
+        XCTAssertEqual(result.unionMinor, 3)
+        XCTAssertEqual(result.historicalXP, 10)
+        XCTAssertEqual(result.localOnly.map(\.id), [pending.id])
+        XCTAssertEqual(try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: owner, currentOwner: { owner }, approved: true, container: container), result)
+        let read = ModelContext(container)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<PersonalGoal>()).first?.exactRecordedMinor, 3)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<SavingTransaction>()).count, 2)
+        XCTAssertEqual(try read.fetch(FetchDescriptor<UserProfile>()).first?.totalXP, 3)
+    }
+
 
     @MainActor
     func testFeatureCompleteAdjustmentCommitPreservesOriginalHistoryAndRejectsStaleCloud() throws {

@@ -529,6 +529,90 @@ enum SavingContributionRestoreCommit {
     }
 }
 
+// MARK: - Exact-currency contribution-only persistence candidate
+// Existing owner-owned personal goals; no adjustment history, profile
+// changes, reward dispatch, uploads or automatic creation of missing goals.
+@MainActor
+enum SavingExactContributionCommit {
+    static func commit(snapshot: SavingExactContributionSnapshot, goalID: UUID,
+                       ownerID: UUID, currentOwner: () -> UUID?,
+                       approved: Bool, container: ModelContainer) throws -> SavingExactRecoveryPreview {
+        guard approved else { throw SavingCloudRestoreDiffError.userReviewRequired }
+        guard currentOwner() == ownerID else { throw SavingExactRecoveryError.accountChanged }
+        let writer = ModelContext(container)
+        writer.autosaveEnabled = false
+        func ownedGoal(_ context: ModelContext) throws -> PersonalGoal {
+            let rows = try context.fetch(FetchDescriptor<PersonalGoal>()).filter { $0.id == goalID }
+            guard rows.count == 1, let goal = rows.first, goal.ownerUserID == ownerID,
+                  !goal.isGroupGoal, goal.groupDetails == nil,
+                  goal.verifiedAdjustmentHistory == nil,
+                  goal.effectiveCurrencyCode == snapshot.currencyCode
+            else { throw SavingCloudRestoreDiffError.invalidLocalEntry }
+            return goal
+        }
+        let goal = try ownedGoal(writer)
+        let currency = goal.effectiveCurrencyCode
+        func localEntries(_ context: ModelContext) throws -> [SavingExactRecoveryPreview.Entry] {
+            let all = try context.fetch(FetchDescriptor<SavingTransaction>())
+            let remoteIDs = Set(snapshot.contributions.map(\.id))
+            guard !all.contains(where: { remoteIDs.contains($0.id) &&
+                ($0.goalId != goalID || $0.userID != ownerID) })
+            else { throw SavingExactRecoveryError.conflictingLocalEvent }
+            return try all.filter { $0.goalId == goalID }.map { row in
+                guard row.userID == ownerID, (row.currencyCode ?? "IDR") == currency,
+                      let minor = row.amountMinorUnits ?? (currency == "IDR" ?
+                          PipoGoalCurrency.legacyMinor(row.amount, code: currency) : nil),
+                      PipoGoalCurrency.legacyMinor(row.amount, code: currency) == minor
+                else { throw SavingCloudRestoreDiffError.invalidLocalEntry }
+                return .init(id: row.id, goalID: goalID, ownerID: ownerID, currencyCode: currency,
+                    minor: minor, xp: row.xpEarned, date: row.date)
+            }
+        }
+        let local = try localEntries(writer)
+        let preview = try SavingExactRecoveryPreview.prepare(goalID: goalID, owner: ownerID,
+            authenticatedOwner: currentOwner(), currency: currency, remote: snapshot, local: local)
+        var before: Int64 = 0
+        for row in local {
+            let (next, overflow) = before.addingReportingOverflow(row.minor)
+            guard !overflow else { throw SavingExactRecoveryError.invalidAmount }
+            before = next
+        }
+        guard goal.exactRecordedMinor == before,
+              PipoGoalCurrency.legacyMinor(goal.currentAmount, code: currency) == before
+        else { throw SavingCloudRestoreDiffError.localBalanceConflict }
+        let balance = NSDecimalNumber(decimal: PipoGoalCurrency.decimal(preview.unionMinor, code: currency)).doubleValue
+        guard PipoGoalCurrency.legacyMinor(balance, code: currency) == preview.unionMinor
+        else { throw SavingExactRecoveryError.invalidAmount }
+        // Refuse values that cannot round-trip through legacy view caches;
+        // do not silently round a cent away during persistence.
+        let imported = try preview.remoteOnly.map { entry -> SavingTransaction in
+            let amount = NSDecimalNumber(decimal: PipoGoalCurrency.decimal(entry.minor, code: currency)).doubleValue
+            guard PipoGoalCurrency.legacyMinor(amount, code: currency) == entry.minor
+            else { throw SavingExactRecoveryError.invalidAmount }
+            return SavingTransaction(id: entry.id, goalId: goalID, amount: amount,
+                amountMinorUnits: entry.minor, currencyCode: currency, xpEarned: entry.xp,
+                date: entry.date, userID: ownerID)
+        }
+        guard currentOwner() == ownerID else { throw SavingExactRecoveryError.accountChanged }
+        if !imported.isEmpty {
+            for row in imported { writer.insert(row) }
+            goal.recordedMinorUnits = preview.unionMinor
+            goal.currentAmount = balance
+            do { try writer.save() } catch { writer.rollback(); throw error }
+        }
+        let reader = ModelContext(container)
+        let persisted = try ownedGoal(reader)
+        let proof = try SavingExactRecoveryPreview.prepare(goalID: goalID, owner: ownerID,
+            authenticatedOwner: currentOwner(), currency: currency, remote: snapshot,
+            local: localEntries(reader))
+        guard proof.remoteOnly.isEmpty, proof.localOnly == preview.localOnly,
+              proof.unionMinor == preview.unionMinor, proof.historicalXP == preview.historicalXP,
+              persisted.exactRecordedMinor == proof.unionMinor
+        else { throw SavingCloudRestoreDiffError.localBalanceConflict }
+        return proof
+    }
+}
+
 // MARK: - Verified adjustment reconciliation candidate
 // The optional goal field and balance are saved together in one SwiftData
 // transaction. No rewards, history deletion, or remote network side effects.

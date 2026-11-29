@@ -4131,6 +4131,18 @@ final class SupabaseService {
             remote: snapshot, local: local)
     }
 
+    /// Staging-only explicit local reconciliation. Still no production route.
+    func stageOnlyCommitExactContributions(goalID: UUID, ownerID: UUID, approved: Bool,
+                                           container: ModelContainer) async throws -> SavingExactRecoveryPreview {
+        guard approved else { throw SavingCloudRestoreDiffError.userReviewRequired }
+        guard client.auth.currentUser?.id == ownerID else { throw SavingExactRecoveryError.accountChanged }
+        let snapshot = try await stageOnlyFetchExactContributions(goalID: goalID)
+        try Task.checkCancellation()
+        return try SavingExactContributionCommit.commit(snapshot: snapshot, goalID: goalID,
+            ownerID: ownerID, currentOwner: { self.client.auth.currentUser?.id },
+            approved: approved, container: container)
+    }
+
     private nonisolated func stageOnlyFetchExactContributions(goalID: UUID) async throws -> SavingExactContributionSnapshot {
         try await client.rpc("get_saving_ledger_snapshot", params: ["p_goal_id": goalID.uuidString]).execute().value
     }
