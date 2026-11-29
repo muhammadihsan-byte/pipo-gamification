@@ -419,9 +419,11 @@ enum SavingPlanBudgetV2LocalCommit {
                 row.amountMinorUnits = minor
                 row.isCompleted = item.isCompleted
                 if existing[item.id] == nil { writer.insert(row) }
+                row.goal = goal
                 next.append(row)
             }
-            for item in goal.subItems where !ids.contains(item.id) { writer.delete(item) }
+            let removed = goal.subItems.filter { !ids.contains($0.id) }
+            for item in removed { writer.delete(item) }
             goal.subItems = next
             goal.targetMinorUnits = desired.targetMinor
             goal.targetAmount = NSDecimalNumber(decimal: request.targetAmount).doubleValue
