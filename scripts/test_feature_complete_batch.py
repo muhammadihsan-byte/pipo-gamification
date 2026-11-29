@@ -235,7 +235,7 @@ enum Timeout: Error { case expected }
         harness = r'''
 import Foundation
 @main struct Runner {
-    static func main() throws {
+    @MainActor static func main() async throws {
         let a=UUID(), b=UUID(), c=UUID(), g=UUID(), e=UUID()
         let ma: [String:Any] = ["user_id":a.uuidString,"role":"creator","state":"accepted"]
         let mb: [String:Any] = ["user_id":b.uuidString,"role":"member","state":"accepted"]
@@ -271,6 +271,40 @@ import Foundation
         precondition(Set(contributionWire.keys) == Set(["p_plan","p_id","p_amount"]))
         do { _ = try PipoGroupContributionRequest(planID:g,eventID:e,amountMinor:-1); fatalError("Negative accepted") }
         catch PipoGroupCloudError.invalidRequest {}
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let journal = PipoGroupContributionJournal(directory: folder)
+        var current: UUID? = b
+        var writes = 0, reads = 0
+        enum Timeout: Error { case expected }
+        func deliver(fail: Bool = false) async throws -> PipoGroupCloudSnapshot {
+            try await PipoGroupContributionDelivery.reconcile(request: contribution, owner: b,
+                journal: journal, currentOwner: { current }, submit: { req in
+                    precondition(req == contribution)
+                    precondition(try! journal.all(for: b).first?.acknowledged == false)
+                    writes += 1
+                    return e
+                }, read: { _ in
+                    reads += 1
+                    if fail { throw Timeout.expected }
+                    return valid
+                })
+        }
+        do { _ = try await deliver(fail: true); fatalError("Timeout accepted") }
+        catch Timeout.expected {}
+        precondition(writes == 1 && reads == 1)
+        precondition(try! PipoGroupContributionJournal(directory: folder).all(for: b).first?.acknowledged == true)
+        let result = try await deliver()
+        precondition(result == valid && writes == 1 && reads == 2)
+        current = c
+        do { _ = try await deliver(); fatalError("Foreign delivery accepted") }
+        catch PipoGroupCloudError.accountChanged {}
+        precondition(writes == 1 && reads == 2)
+        precondition(try! journal.all(for: c).isEmpty)
+        do {
+            _ = try journal.stage(try PipoGroupContributionRequest(planID:g,eventID:e,amountMinor:151),owner:b)
+            fatalError("Changed replay accepted")
+        } catch PipoGroupDeliveryError.conflictingRequest {}
         print("PASS: group client permissions, wire and immutable aggregate")
     }
 }

@@ -3564,17 +3564,14 @@ final class SupabaseService {
         guard state == "revoked" else { throw PipoGroupCloudError.invalidSnapshot }
     }
 
-    /// Caller must persist a stable event UUID before sending; never create a
-    /// fresh event on retry. Remote acknowledgement alone is not a local save.
-    func stageOnlyRecordGroupContribution(_ request: PipoGroupContributionRequest, ownerID: UUID) async throws -> PipoGroupCloudSnapshot {
-        try stageOnlyCheckGroupOwner(ownerID)
-        let id = try await stageOnlyGroupRecordRPC(request)
-        try stageOnlyCheckGroupOwner(ownerID)
-        guard id == request.p_id else { throw PipoGroupCloudError.invalidSnapshot }
-        let snapshot = try await stageOnlyReadGroup(planID: request.p_plan, ownerID: ownerID)
-        guard snapshot.contributions.contains(where: { $0.id == id && $0.memberID == ownerID && $0.amountMinor == request.p_amount })
-        else { throw PipoGroupCloudError.invalidSnapshot }
-        return snapshot
+    /// Persist the owner-bound UUID before RPC delivery. Acknowledged
+    /// contributions recover by readback only, without another server write.
+    func stageOnlyRecordGroupContribution(_ request: PipoGroupContributionRequest, ownerID: UUID,
+        journal: PipoGroupContributionJournal) async throws -> PipoGroupCloudSnapshot {
+        try await PipoGroupContributionDelivery.reconcile(request: request, owner: ownerID,
+            journal: journal, currentOwner: { self.client.auth.currentUser?.id },
+            submit: { try await self.stageOnlyGroupRecordRPC($0) },
+            read: { try await self.stageOnlyReadGroup(planID: $0, ownerID: ownerID) })
     }
 
     private nonisolated func stageOnlyGroupCreateRPC(_ request: PipoGroupCreateRequest) async throws -> UUID {

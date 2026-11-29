@@ -49,3 +49,6 @@ Adds isolated SwiftData persistence for existing owner-bound IDR personal goals 
 
 ## Adjustment reconciliation candidate
 Adds exact correction request/receipt validation and immutable adjustment history replay. The optional `verifiedAdjustmentHistory` goal field is a local SwiftData schema migration candidate; the native suite must validate upgrade and persistence before merge. The staged commit saves verified history and the net IDR balance atomically, retains unsynced contributions, rejects stale/mutated adjustments and never grants XP again. Native regression tests cover replay and stale snapshots; offline contract tests cover correction payloads and ownership. Correction delivery journal/RPC wiring, account-wide recovery and actual UI remain gated. No production SQL, notification or payment activation.
+
+## Group contribution recovery
+The staged group contribution RPC now requires an owner-bound durable delivery journal. It persists the immutable UUID/payload before submission, retains the acknowledgement, checks account identity/cancellation after awaits, and uses readback-only recovery after acknowledgement. Linux regression simulates a read failure and confirms no second write. No local group cache is mutated; invite links/discovery, lifecycle, currency, group erasure, journal cleanup and UI remain release blockers.
