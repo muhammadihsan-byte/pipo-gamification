@@ -24,7 +24,10 @@ final class PipoUIRecordingTests: XCTestCase {
         interactWithCalendar()
         tapButton("Continue")
 
-        XCTAssertTrue(app.staticTexts["What’s your saving rhythm?"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Your saving rhythm"].waitForExistence(timeout: 15),
+                      "Approved saving rhythm screen is missing: \(app.debugDescription)")
+        tapButton("pipo.flex.v2.rhythm.monthly")
+        XCTAssertTrue(app.buttons["pipo.flex.v2.rhythm.monthly"].firstMatch.isSelected)
         tapButton("Continue")
 
         XCTAssertTrue(app.staticTexts["Review your saving plan"].waitForExistence(timeout: 20))

@@ -95,7 +95,7 @@ struct PaywallView: View {
 
     private var purchaseButtonTitle: String {
         guard let product = storeKitManager.slotProduct else {
-            return "Load $2 slot price"
+            return "Load slot price"
         }
         return "\(product.displayPrice) for permanent +1 slot"
     }
