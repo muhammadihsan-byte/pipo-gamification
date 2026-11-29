@@ -31,3 +31,6 @@ Budget V2 now has a staged async submission coordinator and a compile-flag-gated
 
 ## Reminder foundation
 Moved the existing widget due-date calculation into the shared Foundation schedule (same cadence rules). Added pure, account-bound opt-in reminder planning with selected local time, monthly short-month handling, past-date/same-day-save suppression, no Flexible reminders, stable request IDs. It does not request OS permission or schedule notifications. UI/preferences, cancellation/reconciliation and group reminders remain pending approved design. Swift/Linux executable tests exercise real capacity and date planning, plus async CAS recovery under timeout/account switch.
+
+## Entitlement V2 client staging
+Added exact owner-bound decoding and capacity evaluation for the Pay V2 server snapshot, plus a memory-only refresh session that rejects foreign, duplicate, malformed, downgraded revision, and stale responses. Lifetime Pro only affects personal capacity. Unverified/offline state permits free capacity only. Staging RPC adapter is behind the existing undefined flag and does not write the old local profile or activate checkout. Executable Swift/Linux regression now covers refund, old responses and account switching.

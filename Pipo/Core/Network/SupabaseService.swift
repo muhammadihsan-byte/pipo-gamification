@@ -3205,6 +3205,28 @@ final class SupabaseService {
     // flag. Neither method exists in the production app build. A later signed
     // client + audited server migration MUST approve any activation.
     #if PIPO_ISSUE80_STAGING
+    /// Staging only: refresh the owner-bound V2 entitlement projection.
+    /// Never fall back to local paid counters or mutate the existing profile.
+    func stageOnlyRefreshEntitlements(
+        ownerID: UUID, session: PipoEntitlementV2Session
+    ) async throws -> Bool {
+        guard client.auth.currentUser?.id == ownerID,
+              let refresh = session.beginRefresh(for: ownerID) else {
+            throw SupabaseServiceError.notAuthenticated
+        }
+        let rows = try await stageOnlyFetchEntitlements()
+        try Task.checkCancellation()
+        guard client.auth.currentUser?.id == ownerID else {
+            throw SavingCloudRecoveryError.accountChanged
+        }
+        return session.accept(rows, ownerID: ownerID, refresh: refresh,
+                              currentOwner: client.auth.currentUser?.id)
+    }
+
+    private nonisolated func stageOnlyFetchEntitlements() async throws -> [PipoVerifiedEntitlementSnapshot] {
+        try await client.rpc("pipo_read_entitlements_v2").execute().value
+    }
+
     /// Staging only. No production caller, no local plan or history mutation.
     /// The caller must supply the reviewed owner-bound immutable V2 request.
     func issue80StageOnlyReconcilePlanBudget(

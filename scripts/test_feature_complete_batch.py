@@ -53,6 +53,39 @@ import Foundation
         precondition(!manager.canCreateGoal(isGroup:false, activeCount:-1))
         manager.updateEntitlements(purchasedPersonalSlots:Int.max,purchasedGroupSlots:0)
         precondition(manager.canCreateGoal(isGroup:false, activeCount:Int.max))
+        let a = UUID(), b = UUID()
+        let session = PipoEntitlementV2Session()
+        session.activate(owner:a)
+        func verified(_ owner: UUID, _ revision: Int64, _ pro: Bool, _ paid: Int = 0) -> PipoVerifiedEntitlementSnapshot {
+            let json: [String:Any] = ["user_id":owner.uuidString, "free_personal_slots":2,
+                "free_group_creator_slots":1,"permanent_personal_slots":paid,
+                "permanent_group_slots":0,"personal_lifetime_pro":pro,"revision":revision]
+            return try! JSONDecoder().decode(PipoVerifiedEntitlementSnapshot.self,
+                  from:JSONSerialization.data(withJSONObject:json))
+        }
+        let firstRefresh = session.beginRefresh(for:a)!
+        precondition(session.accept([verified(a,1,true)],ownerID:a,refresh:firstRefresh,currentOwner:a))
+        precondition(session.canCreateGoal(isGroup:false,activeCount:Int.max,currentOwner:a))
+        precondition(!session.canCreateGoal(isGroup:true,activeCount:1,currentOwner:a))
+        let stale = session.beginRefresh(for:a)!
+        let newer = session.beginRefresh(for:a)!
+        precondition(!session.canCreateGoal(isGroup:false,activeCount:2,currentOwner:a))
+        precondition(!session.accept([verified(a,1,true)],ownerID:a,refresh:stale,currentOwner:a))
+        precondition(session.accept([verified(a,2,false)],ownerID:a,refresh:newer,currentOwner:a))
+        precondition(!session.canCreateGoal(isGroup:false,activeCount:2,currentOwner:a))
+        let replay = session.beginRefresh(for:a)!
+        precondition(!session.accept([verified(a,1,true)],ownerID:a,refresh:replay,currentOwner:a))
+        let wrong = session.beginRefresh(for:a)!
+        precondition(!session.accept([verified(b,3,true)],ownerID:a,refresh:wrong,currentOwner:a))
+        let foreign = session.beginRefresh(for:a)!
+        session.activate(owner:b)
+        precondition(!session.accept([verified(a,3,true)],ownerID:a,refresh:foreign,currentOwner:b))
+        precondition(!session.canCreateGoal(isGroup:false,activeCount:2,currentOwner:b))
+        let invalid = session.beginRefresh(for:b)!
+        precondition(!session.accept([verified(b,0,true)],ownerID:b,refresh:invalid,currentOwner:b))
+        let empty = session.beginRefresh(for:b)!
+        precondition(!session.accept([],ownerID:b,refresh:empty,currentOwner:b))
+        precondition(!session.canCreateGoal(isGroup:false,activeCount:0,currentOwner:a))
         var cal = Calendar(identifier:.gregorian)
         cal.timeZone = TimeZone(identifier:"Asia/Jakarta")!
         func date(_ y:Int,_ m:Int,_ d:Int,_ h:Int = 0) -> Date {
